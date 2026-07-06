@@ -577,10 +577,8 @@ docs/
 ```
 
 ---
+cd C:\lavalink-server
+java -jar Lavalink.jar
 
-Si quieres, puedo entregarte en un siguiente paso:
-
-- `README` bilingüe ES/EN,
-- `CONTRIBUTING.md` completo,
-- `docs/architecture/*.md` ya redactados,
-- y una propuesta de `docker-compose` + GitHub Actions lista para usar.
+cd C:\Users\lukal\discord-music-bot
+node .\node_modules\ts-node\dist\bin.js src\index.ts
