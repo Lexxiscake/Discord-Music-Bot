@@ -11,7 +11,7 @@
   <img alt="Status" src="https://img.shields.io/badge/status-active%20development-success" />
 </p>
 
-**Estado del proyecto:** ✅ Funcional para uso real en servidores Discord; requiere hardening para entornos enterprise (observabilidad, tests automáticos y CI/CD).
+**Estado del proyecto:** ✅ Funcional para uso real en servidores Discord.
 
 ---
 
