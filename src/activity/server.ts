@@ -363,6 +363,11 @@ async function startYoutubeFast(guildId: string, videoId: string): Promise<void>
 
     let bufferedVideo: Awaited<ReturnType<typeof getBufferedYoutube>> = null;
 
+    // Debug temporal; NO cambia la lógica de reproducción.
+    const bufferStartedAt = Date.now();
+    let bufferError: string | null = null;
+    let bufferReturnedNull = false;
+
     try {
       bufferedVideo = await getBufferedYoutube(
         videoId,
@@ -376,12 +381,33 @@ async function startYoutubeFast(guildId: string, videoId: string): Promise<void>
           broadcast(guildId, serializeVideo(current));
         }
       );
+      bufferReturnedNull = bufferedVideo === null;
     } catch (err) {
+      bufferError = (err as Error).message || "unknown_buffer_error";
       console.warn(
         `[Activity] Buffer en RAM falló (${videoId}); se usa streaming:`,
         (err as Error).message
       );
     }
+
+    // Debug temporal; una sola línea. NO cambia la ruta ni el resto.
+    const bufferMs = Date.now() - bufferStartedAt;
+    const route = bufferedVideo ? "mem" : "stream";
+    const fallbackReason = bufferedVideo
+      ? null
+      : bufferError ?? (bufferReturnedNull ? "getBufferedYoutube_returned_null" : "getBufferedYoutube_returned_null");
+
+    console.log(
+      "[Activity] startYoutubeFast",
+      JSON.stringify({
+        at: new Date().toISOString(),
+        videoId,
+        guildId,
+        route,
+        fallbackReason,
+        bufferMs,
+      })
+    );
 
     const current = videoStates.get(guildId);
     if (!current || current.episodeId !== videoId) return;

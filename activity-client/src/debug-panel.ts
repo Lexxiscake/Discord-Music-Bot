@@ -1,7 +1,7 @@
 // ─────────────────────────────────────────────
 // PANEL DE DEPURACIÓN TEMPORAL (sólo observa)
 // ─────────────────────────────────────────────
-// ?debug=1  o  triple clic en el título (#player-title).
+// Botón fijo "Debug" + ?debug=1 + Ctrl+Shift+D + triple clic en el título (#player-title).
 // NO cambia `playerMode`, no llama play/pause/playVideo, no toca `src`,
 // no reordena nada de la reproducción.
 //
@@ -71,6 +71,21 @@ const TRACKED_VIDEO_EVENTS = [
   "error",
 ] as const;
 
+// Cadenas EXACTAS para videoEl.canPlayType(). No se modifica la reproducción.
+const CODEC_TESTS = [
+  'video/mp4; codecs="avc1.4d401f, mp4a.40.2"',
+  'video/mp4; codecs="av01.0.08M.10, mp4a.40.2"',
+  'video/mp4; codecs="vp09.00.40.08, mp4a.40.2"',
+  'video/webm; codecs="vp9, opus"',
+  'video/mp4; codecs="avc1.4d401f"',
+  'audio/mp4; codecs="mp4a.40.2"',
+] as const;
+
+interface PlayErrorInfo {
+  name: string;
+  message: string;
+}
+
 const messages: PanelMessage[] = [];
 const videoEvents: VideoEvent[] = [];
 const probes = new Map<string, ProbeResult>();
@@ -81,6 +96,7 @@ let getSnapshot: (() => DebugSnapshot) | null = null;
 let panel: HTMLDivElement | null = null;
 let visible = false;
 let renderTimer: number | null = null;
+let lastPlayError: PlayErrorInfo | null = null;
 
 function now(): string {
   return new Date().toISOString().slice(11, 23);
@@ -209,6 +225,106 @@ function trackVideoEvents(el: HTMLVideoElement): void {
       scheduleRender();
     });
   }
+}
+
+function rememberPlayError(err: unknown): void {
+  lastPlayError = {
+    name: err instanceof Error ? err.name : "unknown",
+    message: err instanceof Error ? err.message : safeString(err),
+  };
+  scheduleRender();
+}
+
+/**
+ * Observa el último rechazo/fallo de `<video>.play()`.
+ * Llama SIEMPRE a la original, devuelve el MISMO Promise/resultado y no lo
+ * traga; la app sigue pudiendo hacer `.then/.catch` como antes.
+ */
+function trackPlayErrors(el: HTMLVideoElement): void {
+  const originalPlay = el.play;
+
+  type PlayArgs = Parameters<HTMLVideoElement["play"]>;
+  type PlayResult = ReturnType<HTMLVideoElement["play"]>;
+
+  const patchedPlay = function (this: HTMLVideoElement, ...args: PlayArgs): PlayResult {
+    let result: PlayResult;
+
+    try {
+      result = originalPlay.apply(this, args);
+    } catch (err) {
+      rememberPlayError(err);
+      throw err; // no se traga; no se cambia reproducción
+    }
+
+    Promise.resolve(result).catch((err: unknown) => {
+      rememberPlayError(err); // cadena aparte; no consume el Promise original
+    });
+
+    return result;
+  };
+
+  el.play = patchedPlay;
+}
+
+function canPlayTypeValue(el: HTMLVideoElement, mime: string): string {
+  try {
+    return el.canPlayType(mime);
+  } catch {
+    return "";
+  }
+}
+
+function codecSection(el: HTMLVideoElement): string {
+  const rows = CODEC_TESTS.map((test) => `
+      <tr>
+        <td>${escapeHtml(test)}</td>
+        <td>${escapeHtml(canPlayTypeValue(el, test) || '""')}</td>
+      </tr>`).join("");
+
+  return `
+    <div style="margin-top:8px;font-weight:700">Códecs</div>
+    <div><b>navigator.userAgent</b>: ${escapeHtml(navigator.userAgent)}</div>
+    <table style="border-collapse:collapse;margin-top:4px">
+      <thead>
+        <tr><th style="text-align:left">canPlayType string</th><th style="text-align:left">resultado</th></tr>
+      </thead>
+      <tbody>${rows}</tbody>
+    </table>`;
+}
+
+function fallbackCopy(text: string): boolean {
+  const area = document.createElement("textarea");
+  area.value = text;
+  area.readOnly = true;
+  area.style.cssText = "position:fixed;left:-9999px;top:-9999px;opacity:0";
+  document.body.appendChild(area);
+  area.select();
+  area.setSelectionRange(0, area.value.length);
+
+  try {
+    return document.execCommand("copy");
+  } catch {
+    return false;
+  } finally {
+    area.remove();
+  }
+}
+
+async function copyPanelText(): Promise<void> {
+  if (!panel) return;
+
+  const text = panel.innerText || panel.textContent || "";
+
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return;
+    }
+  } catch {
+    /* fallback */
+  }
+
+  fallbackCopy(text);
 }
 
 function absolute(url: string): string {
@@ -346,7 +462,11 @@ function render(): void {
 
   panel.innerHTML = `
     <div style="font-weight:700;margin-bottom:6px">
-      Debug Activity <button data-debug-close type="button" style="float:right">✕</button>
+      Debug Activity
+      <span>
+        <button data-debug-copy type="button" style="margin-left:6px">Copiar</button>
+        <button data-debug-close type="button">✕</button>
+      </span>
     </div>
 
     <div><b>playerMode</b>: ${escapeHtml(snap.playerMode)}</div>
@@ -360,8 +480,12 @@ function render(): void {
     <div><b>paused</b>: ${String(videoEl.paused)}</div>
     <div><b>error.code</b>: ${escapeHtml(String(err?.code ?? ""))}</div>
     <div><b>error.message</b>: ${escapeHtml(err?.message ?? "")}</div>
+    <div><b>último error de play().name</b>: ${escapeHtml(lastPlayError?.name ?? "")}</div>
+    <div><b>último error de play().message</b>: ${escapeHtml(lastPlayError?.message ?? "")}</div>
     <div><b>ytEl.src</b>: ${escapeHtml(ytEl.src || "")}</div>
     <div><b>ytEl.allow</b>: ${escapeHtml(ytEl.allow || "")}</div>
+
+    ${codecSection(videoEl)}
 
     <div style="margin-top:8px">
       <button data-debug-probe type="button">Probar stream</button>
@@ -377,6 +501,9 @@ function render(): void {
     <pre style="white-space:pre-wrap;max-height:150px;overflow:auto;margin:4px 0">${escapeHtml(JSON.stringify(messages, null, 1))}</pre>
   `;
 
+  panel.querySelector("[data-debug-copy]")?.addEventListener("click", () => {
+    void copyPanelText();
+  });
   panel.querySelector("[data-debug-close]")?.addEventListener("click", () => setVisible(false));
   panel.querySelector("[data-debug-probe]")?.addEventListener("click", () => {
     if (videoEl) void probeYtMedia(videoEl); // sólo al pulsar
@@ -392,6 +519,12 @@ function setVisible(next: boolean): void {
 
 function ensurePanel(): void {
   if (panel) return;
+
+  const existingPanel = document.getElementById("aiko-debug-panel");
+  if (existingPanel instanceof HTMLDivElement) {
+    panel = existingPanel;
+    return;
+  }
 
   panel = document.createElement("div");
   panel.id = "aiko-debug-panel";
@@ -417,15 +550,47 @@ function ensurePanel(): void {
   document.body.appendChild(panel);
 }
 
+/** Botón fijo en esquina inferior derecha; no requiere tocar la URL. */
+function ensureDebugButton(): void {
+  const existing = document.getElementById("aiko-debug-button");
+  if (existing) return; // no duplicar botón ni listeners
+
+  const button = document.createElement("button");
+  button.id = "aiko-debug-button";
+  button.type = "button";
+  button.textContent = "Debug";
+  button.setAttribute("aria-label", "Abrir panel de depuración");
+  button.title = "Debug (Ctrl+Shift+D)";
+  button.style.cssText = [
+    "position:fixed",
+    "right:8px",
+    "bottom:8px",
+    "z-index:2147483647",
+    "padding:6px 10px",
+    "background:rgba(0,0,0,.9)",
+    "color:#fff",
+    "border:1px solid #888",
+    "border-radius:6px",
+    "font:11px ui-monospace,SFMono-Regular,Consolas,monospace",
+    "cursor:pointer",
+    "pointer-events:auto",
+  ].join(";");
+
+  button.addEventListener("click", () => setVisible(!visible));
+  document.body.appendChild(button);
+}
+
 export function initDebugPanel(opts: InitDebugPanelOptions): void {
   videoEl = opts.videoEl;
   ytEl = opts.ytEl;
   getSnapshot = opts.getSnapshot;
 
   ensurePanel();
+  ensureDebugButton();
   patchConsole();
   installWindowErrorHandlers();
   trackVideoEvents(opts.videoEl);
+  trackPlayErrors(opts.videoEl);
 
   let clicks = 0;
   let clickTimer: number | null = null;
@@ -449,6 +614,17 @@ export function initDebugPanel(opts: InitDebugPanelOptions): void {
 
   const debug = new URLSearchParams(window.location.search).get("debug") === "1";
   setVisible(debug);
+
+  // Ctrl+Shift+D abre/cierra sin tocar la URL; no se registra duplicado.
+  window.addEventListener("keydown", (event: KeyboardEvent) => {
+    if (!event.ctrlKey || !event.shiftKey) return;
+    if (event.key !== "D" && event.key !== "d") return;
+    if (event.repeat) return;
+
+    event.preventDefault();
+    event.stopPropagation();
+    setVisible(!visible);
+  });
 
   // Refresco sólo de lectura; no toca reproducción.
   window.setInterval(() => {
