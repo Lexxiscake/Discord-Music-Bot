@@ -64,15 +64,18 @@ const rest = new REST({ version: "10" }).setToken(process.env.DISCORD_TOKEN!);
 
 async function deployCommands() {
   try {
-    console.log("🔄 Registrando comandos slash...");
+    const guildId = process.env.GUILD_ID?.trim();
+    const route   = guildId
+      ? Routes.applicationGuildCommands(process.env.CLIENT_ID!, guildId)
+      : Routes.applicationCommands(process.env.CLIENT_ID!);
 
-    await rest.put(
-      Routes.applicationGuildCommands(
-        process.env.CLIENT_ID!,
-        process.env.GUILD_ID!
-      ),
-      { body: commands }
+    console.log(
+      guildId
+        ? `🔄 Registrando comandos slash en el guild ${guildId} (instantáneo)...`
+        : "🔄 Registrando comandos slash globales (puede tardar hasta 1 hora)..."
     );
+
+    await rest.put(route, { body: commands });
 
     console.log(
       "✅ Comandos registrados:\n" +

@@ -10,6 +10,7 @@ import dotenv from "dotenv";
 dotenv.config();
 
 import { createLavalinkClient } from "./lavalink/client";
+import { startActivityServer } from "./activity/server";
 import {
   playSong,
   skipSong,
@@ -39,20 +40,42 @@ const client = new Client({
 let lavalink: Shoukaku;
 
 async function start() {
+  if (!process.env.DISCORD_TOKEN) {
+    throw new Error("Falta DISCORD_TOKEN en el archivo .env");
+  }
+
   console.log("🚀 Iniciando bot...");
+
+  // Actividad de Discord (GIF de la ardilla). Corre en este mismo proceso;
+  // si el puerto falla, solo se registra el error y la música sigue igual.
+  startActivityServer();
+
   await client.login(process.env.DISCORD_TOKEN);
   console.log(`✅ Logeado como ${client.user?.tag}`);
   lavalink = createLavalinkClient(client);
   console.log("🧩 Shoukaku creado");
 }
 
-start().catch(console.error);
+start().catch((err) => {
+  console.error("❌ No se pudo iniciar el bot:", err);
+  process.exit(1);
+});
+
+process.on("unhandledRejection", (err) => {
+  console.error("[UnhandledRejection]", err);
+});
+
+client.on("error", (err) => {
+  console.error("[Discord Client Error]", err);
+});
 
 // ─────────────────────────────────────────────
 // AUTO-DISCONNECT — detecta canal vacío
 // ─────────────────────────────────────────────
 
 client.on("voiceStateUpdate", (oldState: VoiceState, newState: VoiceState) => {
+  if (!lavalink) return;
+
   const guildId = oldState.guild.id;
   const queue   = queues.get(guildId);
   if (!queue) return;
@@ -70,19 +93,11 @@ client.on("voiceStateUpdate", (oldState: VoiceState, newState: VoiceState) => {
   // Contar miembros humanos en el canal (excluir bots)
   const humans = channel.members.filter((m) => !m.user.bot).size;
 
-  // Obtener el textChannel desde la queue para los mensajes
-  // Buscamos el primer canal de texto disponible del servidor
-  const textChannel = oldState.guild.channels.cache
-    .filter((c) => c.isTextBased() && c.isSendable())
-    .first() as TextChannel | undefined;
-
-  if (!textChannel) return;
-
   if (humans === 0) {
-    // Canal quedó vacío → programar desconexión
-    onVoiceChannelEmpty(guildId, lavalink, textChannel);
+    // Canal quedó vacío → pausar y programar desconexión
+    onVoiceChannelEmpty(guildId, lavalink);
   } else if (newState.channelId === botChannelId) {
-    // Alguien se unió al canal del bot → cancelar timer
+    // Alguien se unió al canal del bot → cancelar timer y reanudar
     onVoiceChannelJoined(guildId);
   }
 });
@@ -97,6 +112,22 @@ client.on("interactionCreate", async (interaction: Interaction) => {
   const { commandName } = interaction;
 
   try {
+    if (!interaction.inGuild() || !interaction.guildId) {
+      await interaction.reply({
+        content: "❌ Este bot solo funciona dentro de un servidor.",
+        ephemeral: true,
+      });
+      return;
+    }
+
+    if (!lavalink) {
+      await interaction.reply({
+        content: "⏳ El bot todavía se está iniciando. Intenta de nuevo en unos segundos.",
+        ephemeral: true,
+      });
+      return;
+    }
+
     switch (commandName) {
 
       case "ping": {
@@ -105,7 +136,9 @@ client.on("interactionCreate", async (interaction: Interaction) => {
       }
 
       case "play": {
-        const member       = interaction.guild?.members.cache.get(interaction.user.id);
+        const member = await interaction.guild?.members
+          .fetch(interaction.user.id)
+          .catch(() => null);
         const voiceChannel = member?.voice.channel;
 
         if (!voiceChannel) {
@@ -119,33 +152,54 @@ client.on("interactionCreate", async (interaction: Interaction) => {
           return;
         }
 
+        const textChannel = interaction.channel;
+        if (!textChannel || !textChannel.isTextBased() || !textChannel.isSendable()) {
+          await interaction.reply({
+            content: "❌ Necesito un canal de texto donde poder responder.",
+            ephemeral: true,
+          });
+          return;
+        }
+
         await interaction.deferReply();
         await interaction.editReply(`🔎 Buscando: \`${query}\``);
 
-        await playSong(lavalink, interaction.guildId!, voiceChannel, interaction.channel as TextChannel, query);
+        const result = await playSong(
+          lavalink,
+          interaction.guildId,
+          voiceChannel,
+          textChannel as TextChannel,
+          query
+        );
+
+        await interaction.editReply(result);
         break;
       }
 
       case "skip": {
-        await interaction.deferReply();
-        await skipSong(lavalink, interaction.guildId!, interaction.channel as TextChannel);
-        await interaction.editReply("⏭ Canción saltada.");
+        const result = await skipSong(interaction.guildId);
+
+        if (result === "skipped") {
+          await interaction.reply("⏭ Canción saltada.");
+        } else {
+          await interaction.reply({ content: "❌ No hay nada reproduciéndose.", ephemeral: true });
+        }
         break;
       }
 
       case "stop": {
-        await stopSong(interaction.guildId!, lavalink);
+        await stopSong(interaction.guildId, lavalink);
         await interaction.reply("⏹ Música detenida y cola limpiada.");
         break;
       }
 
       case "queue": {
-        await interaction.reply(getQueue(interaction.guildId!));
+        await interaction.reply(getQueue(interaction.guildId));
         break;
       }
 
       case "pause": {
-        const result = await pauseSong(interaction.guildId!);
+        const result = await pauseSong(interaction.guildId);
         if (result === "paused") {
           await interaction.reply("⏸ Música pausada. Usa `/resume` para continuar.");
         } else {
@@ -155,7 +209,7 @@ client.on("interactionCreate", async (interaction: Interaction) => {
       }
 
       case "resume": {
-        const result = await resumeSong(interaction.guildId!);
+        const result = await resumeSong(interaction.guildId);
         if (result === "resumed") {
           await interaction.reply("▶️ Reproducción reanudada.");
         } else {
@@ -179,7 +233,7 @@ client.on("interactionCreate", async (interaction: Interaction) => {
         else if (parts.length === 3) totalSeconds = parts[0] * 3600 + parts[1] * 60 + parts[2];
 
         const posMs  = totalSeconds * 1000;
-        const result = await seekSong(interaction.guildId!, posMs);
+        const result = await seekSong(interaction.guildId, posMs);
 
         switch (result) {
           case "ok":           await interaction.reply(`⏩ Saltando a \`${formatDuration(posMs)}\`.`); break;
@@ -191,7 +245,7 @@ client.on("interactionCreate", async (interaction: Interaction) => {
       }
 
       case "nowplaying": {
-        const info = getNowPlaying(interaction.guildId!);
+        const info = getNowPlaying(interaction.guildId);
 
         if (!info) {
           await interaction.reply({ content: "❌ No hay nada reproduciéndose.", ephemeral: true });
@@ -217,7 +271,7 @@ client.on("interactionCreate", async (interaction: Interaction) => {
       }
 
       case "shuffle": {
-        const guildId = interaction.guildId!;
+        const guildId = interaction.guildId;
         const queue   = queues.get(guildId);
         const enabled = toggleShuffle(guildId);
 
@@ -244,7 +298,7 @@ client.on("interactionCreate", async (interaction: Interaction) => {
       }
 
       case "loopplaylist": {
-        const enabled = toggleLoop(interaction.guildId!);
+        const enabled = toggleLoop(interaction.guildId);
         await interaction.reply(enabled ? "🔁 Loop infinito activado." : "⏹ Loop infinito desactivado.");
         break;
       }
@@ -252,13 +306,21 @@ client.on("interactionCreate", async (interaction: Interaction) => {
     }
   } catch (err) {
     console.error("[Command Error]", err);
-    if (interaction.isRepliable()) {
-      const msg = { content: "❌ Ocurrió un error ejecutando el comando.", ephemeral: true };
-      if (interaction.deferred || interaction.replied) {
-        await interaction.followUp(msg);
+
+    if (!interaction.isRepliable()) return;
+
+    const content = "❌ Ocurrió un error ejecutando el comando.";
+
+    try {
+      if (interaction.deferred && !interaction.replied) {
+        await interaction.editReply({ content });
+      } else if (interaction.replied) {
+        await interaction.followUp({ content, ephemeral: true });
       } else {
-        await interaction.reply(msg);
+        await interaction.reply({ content, ephemeral: true });
       }
+    } catch (replyErr) {
+      console.error("[Command Error] No se pudo responder:", replyErr);
     }
   }
 });

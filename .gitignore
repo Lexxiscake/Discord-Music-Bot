@@ -1,4 +1,8 @@
 node_modules/
 .env
 dist/
+/public/
 lavalink-server/
+*.log
+.cache/
+youtube-cache/

@@ -1,0 +1,711 @@
+:root {
+  color-scheme: dark;
+  --bg: #000000;
+  --panel: #121216;
+  --panel-2: #1b1b21;
+  --line: rgba(255, 255, 255, 0.09);
+  --text: #f2f3f5;
+  --dim: rgba(255, 255, 255, 0.55);
+  --accent: #7c6cff;
+  --danger: #ff5d6c;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  background: var(--bg);
+  overflow: hidden;
+  font-family: "gg sans", "Segoe UI", system-ui, sans-serif;
+  color: var(--text);
+}
+
+button {
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+}
+
+#app {
+  position: fixed;
+  inset: 0;
+  background: var(--bg);
+}
+
+.hidden {
+  display: none !important;
+}
+
+/* ─────────────────────────────────────────────
+   INICIO / BIBLIOTECA
+   ───────────────────────────────────────────── */
+
+#home {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.9rem;
+  padding: 1.4rem 1.4rem 1rem;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+}
+
+body.player-active #home,
+body.gif-full #home {
+  display: none;
+}
+
+.home-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 1rem;
+}
+
+.home-header h1 {
+  margin: 0;
+  font-size: 1.35rem;
+  letter-spacing: 0.02em;
+}
+
+.status {
+  margin: 0.2rem 0 0;
+  font-size: 0.75rem;
+  color: rgba(255, 255, 255, 0.32);
+}
+
+.status.offline {
+  color: rgba(255, 120, 120, 0.7);
+}
+
+.ghost {
+  border: 1px solid var(--line);
+  background: transparent;
+  border-radius: 999px;
+  width: 2.2rem;
+  height: 2.2rem;
+  line-height: 1;
+  color: var(--dim);
+}
+
+.ghost:hover {
+  background: var(--panel-2);
+  color: var(--text);
+}
+
+.library-head {
+  display: flex;
+  align-items: baseline;
+  gap: 0.6rem;
+}
+
+.library-head h2 {
+  margin: 0;
+  font-size: 0.85rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--dim);
+}
+
+.count {
+  font-size: 0.75rem;
+  color: rgba(255, 255, 255, 0.3);
+}
+
+.library {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  padding-right: 0.2rem;
+}
+
+/* En el menú principal scrollea toda la página, no solo la lista. */
+#home .library {
+  flex: 0 0 auto;
+}
+
+/* En el cajón sobre el vídeo scrollea solo la lista. */
+.drawer .library {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+#home::-webkit-scrollbar,
+.library::-webkit-scrollbar {
+  width: 8px;
+}
+
+#home::-webkit-scrollbar-thumb,
+.library::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.14);
+  border-radius: 999px;
+}
+
+.library details {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 0.75rem;
+  overflow: hidden;
+}
+
+.library summary {
+  list-style: none;
+  cursor: pointer;
+  padding: 0.85rem 1rem;
+  font-weight: 600;
+  font-size: 0.95rem;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.library summary::-webkit-details-marker {
+  display: none;
+}
+
+.library summary::after {
+  content: "▸";
+  color: var(--dim);
+  transition: transform 0.15s ease;
+}
+
+.library details[open] summary::after {
+  transform: rotate(90deg);
+}
+
+.library summary:hover {
+  background: var(--panel-2);
+}
+
+.episodes {
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--line);
+}
+
+.episode {
+  display: flex;
+  align-items: center;
+  gap: 0.7rem;
+  width: 100%;
+  padding: 0.65rem 1rem;
+  border: 0;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.04);
+  background: transparent;
+  text-align: left;
+}
+
+.episode:last-child {
+  border-bottom: 0;
+}
+
+.episode:hover {
+  background: rgba(124, 108, 255, 0.12);
+}
+
+.ep-num {
+  flex: 0 0 auto;
+  min-width: 1.7rem;
+  height: 1.7rem;
+  display: grid;
+  place-items: center;
+  border-radius: 0.5rem;
+  background: var(--panel-2);
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--dim);
+}
+
+.ep-label {
+  flex: 1;
+  min-width: 0;
+  font-size: 0.88rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ep-progress {
+  flex: 0 0 auto;
+  font-size: 0.72rem;
+  color: var(--accent);
+}
+
+.hint {
+  margin: 0;
+  text-align: center;
+  font-size: 0.72rem;
+  color: rgba(255, 255, 255, 0.22);
+}
+
+.library-empty {
+  padding: 1rem;
+  border: 1px dashed var(--line);
+  border-radius: 0.75rem;
+  color: var(--dim);
+  font-size: 0.82rem;
+  line-height: 1.5;
+}
+
+/* ─────────────────────────────────────────────
+   REPRODUCTOR
+   ───────────────────────────────────────────── */
+
+#player {
+  position: absolute;
+  inset: 0;
+  display: none;
+  background: #000;
+}
+
+body.player-active #player {
+  display: block;
+}
+
+#video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  background: #000;
+}
+
+.player-top,
+.player-bottom {
+  position: absolute;
+  left: 0;
+  right: 0;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  padding: 0.8rem 1rem;
+  transition: opacity 0.2s ease;
+}
+
+.player-top {
+  top: 0;
+  background: linear-gradient(to bottom, rgba(0, 0, 0, 0.75), transparent);
+}
+
+.player-bottom {
+  bottom: 0;
+  background: linear-gradient(to top, rgba(0, 0, 0, 0.8), transparent);
+}
+
+/* Barra de reproducción + controles superiores: se ocultan si el cursor
+   no está sobre el vídeo. (Solo en dispositivos con cursor.) */
+@media (hover: hover) {
+  #player .player-bottom,
+  #player .player-top {
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  #player:hover .player-bottom,
+  #player:focus-within .player-bottom,
+  #player:hover .player-top,
+  #player:focus-within .player-top {
+    opacity: 1;
+    pointer-events: auto;
+  }
+}
+
+/* Control de volumen (0–100). */
+.volume {
+  flex: 0 0 auto;
+  width: clamp(64px, 12vw, 110px);
+  height: 4px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.player-title {
+  flex: 1;
+  min-width: 0;
+  text-align: center;
+  font-size: 0.82rem;
+  color: rgba(255, 255, 255, 0.82);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pill {
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(20, 20, 24, 0.72);
+  backdrop-filter: blur(6px);
+  border-radius: 999px;
+  padding: 0.42rem 0.85rem;
+  font-size: 0.78rem;
+  white-space: nowrap;
+}
+
+.pill:hover {
+  background: rgba(40, 40, 48, 0.9);
+}
+
+.pill.danger {
+  color: var(--danger);
+  border-color: rgba(255, 93, 108, 0.4);
+}
+
+.icon {
+  border: 0;
+  background: transparent;
+  width: 2rem;
+  height: 2rem;
+  display: grid;
+  place-items: center;
+  border-radius: 0.5rem;
+  font-size: 1rem;
+}
+
+.icon:hover {
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.time {
+  font-size: 0.72rem;
+  font-variant-numeric: tabular-nums;
+  color: rgba(255, 255, 255, 0.7);
+  min-width: 2.6rem;
+  text-align: center;
+}
+
+.seek {
+  flex: 1;
+  min-width: 0;
+  height: 4px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.autoplay {
+  position: absolute;
+  inset: 0;
+  z-index: 8;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.8rem;
+  background: rgba(0, 0, 0, 0.55);
+}
+
+.autoplay p {
+  margin: 0;
+  font-size: 0.78rem;
+  color: var(--dim);
+}
+
+/* Progreso de preparación de YouTube (descarga + mezcla en el servidor). */
+.prep-card {
+  width: min(320px, 80%);
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+  text-align: center;
+}
+
+.prep-title {
+  margin: 0;
+  font-size: 0.9rem;
+  font-weight: 600;
+  color: #fff;
+}
+
+.prep-bar {
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.16);
+  overflow: hidden;
+}
+
+.prep-fill {
+  width: 0;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent);
+  transition: width 0.25s ease;
+}
+
+.prep-text {
+  margin: 0;
+  font-size: 0.75rem;
+  color: var(--dim);
+  font-variant-numeric: tabular-nums;
+}
+
+.big-play {
+  border: 0;
+  border-radius: 999px;
+  padding: 0.9rem 1.6rem;
+  font-size: 1rem;
+  font-weight: 600;
+  background: var(--accent);
+  color: #fff;
+  box-shadow: 0 10px 30px rgba(124, 108, 255, 0.35);
+}
+
+.big-play:hover {
+  filter: brightness(1.08);
+}
+
+/* ─────────────────────────────────────────────
+   CAJÓN DE BIBLIOTECA
+   ───────────────────────────────────────────── */
+
+.drawer {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 30;
+  width: min(360px, 88vw);
+  display: flex;
+  flex-direction: column;
+  gap: 0.7rem;
+  padding: 1rem;
+  background: rgba(14, 14, 18, 0.96);
+  backdrop-filter: blur(12px);
+  border-left: 1px solid var(--line);
+  box-shadow: -20px 0 50px rgba(0, 0, 0, 0.5);
+}
+
+.drawer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.drawer-head h2 {
+  margin: 0;
+  font-size: 0.85rem;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--dim);
+}
+
+/* ─────────────────────────────────────────────
+   GIF
+   ───────────────────────────────────────────── */
+
+#gif {
+  position: absolute;
+  inset: 0;
+  z-index: 100;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  object-position: center;
+  display: none;
+  background: #000;
+  cursor: pointer;
+}
+
+body.gif-full #gif {
+  display: block;
+}
+
+.gif-hint {
+  position: absolute;
+  left: 50%;
+  bottom: 1.4rem;
+  transform: translateX(-50%);
+  z-index: 101;
+  display: none;
+  padding: 0.35rem 0.8rem;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.55);
+  font-size: 0.72rem;
+  color: rgba(255, 255, 255, 0.6);
+  pointer-events: none;
+}
+
+body.gif-full .gif-hint {
+  display: block;
+}
+
+/* Aviso pequeño: el vídeo sigue sonando y visible. */
+.gif-toast {
+  position: absolute;
+  right: 1rem;
+  bottom: 4.6rem;
+  z-index: 50;
+  width: min(230px, 42vw);
+  border-radius: 0.8rem;
+  overflow: hidden;
+  background: rgba(10, 10, 14, 0.92);
+  border: 1px solid var(--line);
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.55);
+}
+
+#gif-toast-img {
+  display: block;
+  width: 100%;
+  max-height: 170px;
+  object-fit: contain;
+  background: #000;
+}
+
+.gif-toast-actions {
+  display: flex;
+  gap: 0.4rem;
+  padding: 0.45rem;
+}
+
+.gif-toast-actions .pill {
+  flex: 1;
+  padding: 0.35rem 0.5rem;
+  font-size: 0.7rem;
+}
+
+
+/* -----------------------------------------
+   MENU: ANIME / VIDEO
+   ----------------------------------------- */
+
+.tabs {
+  display: flex;
+  gap: 0.4rem;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 0.3rem;
+}
+
+.tab {
+  flex: 1;
+  border: 0;
+  background: transparent;
+  border-radius: 999px;
+  padding: 0.55rem 0.9rem;
+  font-weight: 600;
+  font-size: 0.85rem;
+  color: var(--dim);
+}
+
+.tab.active {
+  background: var(--accent);
+  color: #fff;
+}
+
+.anime-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.video-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 0.7rem;
+}
+
+.seg {
+  display: flex;
+  gap: 0.3rem;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 0.3rem;
+}
+
+.seg-btn {
+  flex: 1;
+  border: 0;
+  background: transparent;
+  border-radius: 999px;
+  padding: 0.5rem 0.8rem;
+  font-size: 0.82rem;
+  color: var(--dim);
+}
+
+.seg-btn.active {
+  background: var(--panel-2);
+  color: var(--text);
+}
+
+.video-label {
+  font-size: 0.78rem;
+  color: var(--dim);
+}
+
+.video-url {
+  width: 100%;
+  border: 1px solid var(--line);
+  border-radius: 0.6rem;
+  padding: 0.7rem 0.8rem;
+  background: var(--panel);
+  color: var(--text);
+  font: inherit;
+}
+
+.video-url:focus {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.primary {
+  border: 0;
+  border-radius: 0.7rem;
+  padding: 0.75rem 1rem;
+  background: var(--accent);
+  color: #fff;
+  font-weight: 600;
+}
+
+.primary:hover {
+  filter: brightness(1.08);
+}
+
+.video-hint {
+  margin: 0;
+  font-size: 0.74rem;
+  color: rgba(255, 255, 255, 0.32);
+  line-height: 1.4;
+}
+
+.video-error {
+  margin: 0;
+  font-size: 0.78rem;
+  color: var(--danger);
+}
+
+/* ---- YouTube ---- */
+
+.yt-player {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  border: 0;
+  background: #000;
+  display: none;
+}
+
+body.youtube .yt-player {
+  display: block;
+}
+
+body.youtube #video {
+  display: none;
+}
+
+/* YouTube usa sus propios controles; ocultamos los nuestros. */
+body.youtube #player .player-bottom {
+  display: none;
+}

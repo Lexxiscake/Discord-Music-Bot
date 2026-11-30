@@ -1,0 +1,1453 @@
+import { DiscordSDK } from "@discord/embedded-app-sdk";
+import "./style.css";
+import { initDebugPanel } from "./debug-panel";
+import {
+  YouTubePlayer,
+  extractYoutubeId,
+  youtubeEmbedSrc,
+  ytErrorMessage,
+} from "./youtube-player";
+import { applyUrlMappings } from "./discord-patches";
+
+// ─────────────────────────────────────────────
+// TIPOS
+// ─────────────────────────────────────────────
+
+interface PublicEpisode {
+  id: string;
+  title: string;
+  number: number | null;
+  size: number;
+  src: string;
+}
+
+interface PublicAnime {
+  id: string;
+  title: string;
+  episodes: PublicEpisode[];
+}
+
+interface VideoStatePayload {
+  type: "video";
+  sourceType?: "local" | "direct" | "youtube";
+  animeId?: string;
+  episodeId?: string;
+  animeTitle?: string;
+  episodeTitle?: string;
+  title?: string;
+  src: string;
+  positionMs: number;
+  paused: boolean;
+  preparing?: boolean;
+  progress?: number;
+  preparingLabel?: string | null;
+  durationMs?: number;
+  externalUrl?: string | null;
+  stream?: boolean;
+  seekSeq?: number;
+  serverNow: number;
+}
+
+type ServerMessage =
+  | { type: "show"; gif?: string; title?: string }
+  | { type: "hide" }
+  | { type: "library"; animes?: PublicAnime[] }
+  | VideoStatePayload
+  | { type: "videoStop" }
+  | { type: "videoError"; message?: string };
+
+// ─────────────────────────────────────────────
+// ELEMENTOS
+// ─────────────────────────────────────────────
+
+function el<T extends Element>(selector: string): T {
+  const node = document.querySelector<T>(selector);
+  if (!node) throw new Error(`Falta el elemento ${selector}`);
+  return node;
+}
+
+const gifEl = el<HTMLImageElement>("#gif");
+const gifToast = el<HTMLDivElement>("#gif-toast");
+const gifToastImg = el<HTMLImageElement>("#gif-toast-img");
+const gifToastFull = el<HTMLButtonElement>("#gif-toast-full");
+const gifToastClose = el<HTMLButtonElement>("#gif-toast-close");
+
+const statusEl = el<HTMLParagraphElement>("#status");
+const libraryEl = el<HTMLDivElement>("#library");
+const libraryCountEl = el<HTMLSpanElement>("#library-count");
+const refreshBtn = el<HTMLButtonElement>("#btn-refresh");
+
+const videoEl = el<HTMLVideoElement>("#video");
+const ytEl = el<HTMLIFrameElement>("#yt-player");
+const playerEl = el<HTMLElement>("#player");
+const playerTitleEl = el<HTMLDivElement>("#player-title");
+const libraryBtn = el<HTMLButtonElement>("#btn-library");
+const closeVideoBtn = el<HTMLButtonElement>("#btn-close-video");
+const openYoutubeBtn = el<HTMLButtonElement>("#btn-open-youtube");
+const playPauseBtn = el<HTMLButtonElement>("#btn-playpause");
+const seekEl = el<HTMLInputElement>("#seek");
+const timeCurrentEl = el<HTMLSpanElement>("#time-current");
+const timeDurationEl = el<HTMLSpanElement>("#time-duration");
+const muteBtn = el<HTMLButtonElement>("#btn-mute");
+const volumeEl = el<HTMLInputElement>("#volume");
+const fullscreenBtn = el<HTMLButtonElement>("#btn-fullscreen");
+
+// Menú
+const tabAnimeBtn = el<HTMLButtonElement>("#tab-anime");
+const tabVideoBtn = el<HTMLButtonElement>("#tab-video");
+const animePaneEl = el<HTMLDivElement>("#anime-pane");
+const videoPaneEl = el<HTMLDivElement>("#video-pane");
+const srcYoutubeBtn = el<HTMLButtonElement>("#src-youtube");
+const srcDirectBtn = el<HTMLButtonElement>("#src-direct");
+const modeStreamBtn = el<HTMLButtonElement>("#mode-stream");
+const modeDownloadBtn = el<HTMLButtonElement>("#mode-download");
+const modeIframeBtn = el<HTMLButtonElement>("#mode-iframe");
+const videoModeEl = el<HTMLDivElement>("#video-mode");
+const videoUrlEl = el<HTMLInputElement>("#video-url");
+const videoUrlLabelEl = el<HTMLLabelElement>("#video-url-label");
+const openVideoBtn = el<HTMLButtonElement>("#btn-open-video");
+const videoHintEl = el<HTMLParagraphElement>("#video-hint");
+const videoErrorEl = el<HTMLParagraphElement>("#video-error");
+
+const autoplayOverlay = el<HTMLDivElement>("#autoplay-overlay");
+const startBtn = el<HTMLButtonElement>("#btn-start");
+const preparingOverlay = el<HTMLDivElement>("#preparing-overlay");
+const preparingFill = el<HTMLDivElement>("#preparing-fill");
+const preparingText = el<HTMLParagraphElement>("#preparing-text");
+
+const drawerEl = el<HTMLElement>("#drawer");
+const drawerLibraryEl = el<HTMLDivElement>("#drawer-library");
+const closeDrawerBtn = el<HTMLButtonElement>("#btn-close-drawer");
+
+// ─────────────────────────────────────────────
+// ESTADO
+// ─────────────────────────────────────────────
+
+const DEFAULT_GIF = "/ardilla.gif";
+const RECONNECT_BASE_MS = 1_000;
+const RECONNECT_MAX_MS = 15_000;
+const SAVE_EVERY_MS = 5_000;
+
+let library: PublicAnime[] = [];
+let playerActive = false;
+let gifActive = false;
+let gifFull = false;
+let currentGifPath = DEFAULT_GIF;
+
+let currentVideo: { animeId: string; episodeId: string } | null = null;
+let lastVideoState: VideoStatePayload | null = null;
+let pendingSeekSeconds: number | null = null;
+let seeking = false;
+let lastSaveAt = 0;
+
+// Streaming de YouTube: ffmpeg puede reiniciar los timestamps a 0 al
+// arrancar desde `?t=`, así que guardamos el desfase para mostrar el
+// tiempo absoluto y poder seekear.
+let streamOffset = 0;
+let streamPendingStart = 0;
+let streamSeekSeq = -1;
+let streamRetries = 0;
+
+// Reproductor
+type PlayerMode = "local" | "youtube";
+let playerMode: PlayerMode = "local";
+
+// Pestaña de menú y origen del vídeo
+let videoSource: "youtube" | "direct" = "youtube";
+let youtubeMode: "stream" | "download" | "iframe" = "stream";
+
+let socket: WebSocket | null = null;
+let reconnectTimer: number | null = null;
+let attempt = 0;
+let currentGuildId = "";
+
+let discordSdk: DiscordSDK | null = null;
+let currentYoutubeUrl: string | null = null;
+let youtubePlayer: YouTubePlayer | null = null;
+let ytPlaying = false;
+
+// ─────────────────────────────────────────────
+// UI BÁSICA
+// ─────────────────────────────────────────────
+
+function updateBodyModes(): void {
+  document.body.classList.toggle("player-active", playerActive);
+  document.body.classList.toggle("gif-full", gifFull);
+}
+
+function setPlayerMode(mode: PlayerMode): void {
+  playerMode = mode;
+  document.body.classList.toggle("youtube", mode === "youtube");
+  if (mode === "youtube") {
+    videoEl.pause();
+  }
+}
+
+function setStatus(text: string, offline = false): void {
+  statusEl.textContent = text;
+  statusEl.classList.toggle("offline", offline);
+}
+
+function formatTime(totalSeconds: number): string {
+  if (!Number.isFinite(totalSeconds) || totalSeconds < 0) return "0:00";
+
+  const total = Math.floor(totalSeconds);
+  const s = total % 60;
+  const m = Math.floor((total / 60) % 60);
+  const h = Math.floor(total / 3600);
+  const pad = (n: number) => String(n).padStart(2, "0");
+
+  return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`;
+}
+
+// ─────────────────────────────────────────────
+// PROGRESO (localStorage)
+// ─────────────────────────────────────────────
+
+function progressKey(animeId: string, episodeId: string): string {
+  return `aiko.progress.${animeId}.${episodeId}`;
+}
+
+function getProgress(animeId: string, episodeId: string): number {
+  try {
+    const raw = localStorage.getItem(progressKey(animeId, episodeId));
+    const value = raw ? Number(raw) : 0;
+    return Number.isFinite(value) && value > 0 ? value : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function saveProgress(animeId: string, episodeId: string, seconds: number): void {
+  if (!Number.isFinite(seconds) || seconds <= 0) return;
+  try {
+    localStorage.setItem(progressKey(animeId, episodeId), String(Math.floor(seconds)));
+  } catch {
+    /* almacenamiento no disponible */
+  }
+}
+
+function clearProgress(animeId: string, episodeId: string): void {
+  try {
+    localStorage.removeItem(progressKey(animeId, episodeId));
+  } catch {
+    /* ignorar */
+  }
+}
+
+// ─────────────────────────────────────────────
+// BIBLIOTECA
+// ─────────────────────────────────────────────
+
+function episodeButton(anime: PublicAnime, episode: PublicEpisode): HTMLButtonElement {
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "episode";
+
+  const num = document.createElement("span");
+  num.className = "ep-num";
+  num.textContent = episode.number != null ? String(episode.number) : "•";
+
+  const label = document.createElement("span");
+  label.className = "ep-label";
+  label.textContent = episode.title;
+
+  const saved = getProgress(anime.id, episode.id);
+  const progress = document.createElement("span");
+  progress.className = "ep-progress";
+  progress.textContent = saved > 5 ? formatTime(saved) : "";
+
+  btn.append(num, label, progress);
+
+  btn.addEventListener("click", () => {
+    send({
+      type: "videoPlay",
+      animeId: anime.id,
+      episodeId: episode.id,
+      positionMs: saved > 5 ? Math.round(saved * 1000) : 0,
+    });
+    closeDrawer();
+  });
+
+  return btn;
+}
+
+function renderInto(container: HTMLElement): void {
+  container.replaceChildren();
+
+  if (library.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "library-empty";
+    empty.textContent =
+      "No se encontraron animes. Comprueba que ANIME_DIR apunte a la carpeta correcta y pulsa ⟳.";
+    container.appendChild(empty);
+    return;
+  }
+
+  for (const anime of library) {
+    const details = document.createElement("details");
+    // Con una sola serie, se abre directamente para ahorrar un clic.
+    if (library.length === 1) details.open = true;
+
+    const summary = document.createElement("summary");
+    const name = document.createElement("span");
+    name.textContent = anime.title;
+    const count = document.createElement("span");
+    count.className = "count";
+    count.textContent = `${anime.episodes.length} ep.`;
+    summary.append(name, count);
+    details.appendChild(summary);
+
+    const list = document.createElement("div");
+    list.className = "episodes";
+    for (const episode of anime.episodes) {
+      list.appendChild(episodeButton(anime, episode));
+    }
+    details.appendChild(list);
+
+    container.appendChild(details);
+  }
+}
+
+function renderLibrary(): void {
+  renderInto(libraryEl);
+  renderInto(drawerLibraryEl);
+  const series = library.length;
+  libraryCountEl.textContent = `${series} serie${series === 1 ? "" : "s"}`;
+}
+
+async function refreshLibrary(): Promise<void> {
+  try {
+    const res = await fetch("/api/library", { cache: "no-store" });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+
+    const data = (await res.json()) as { animes?: PublicAnime[] };
+    if (Array.isArray(data.animes)) {
+      library = data.animes;
+      renderLibrary();
+    }
+  } catch (err) {
+    console.warn("[Activity] No se pudo recargar la biblioteca:", err);
+    setStatus("No se pudo cargar la biblioteca.", true);
+  }
+}
+
+// ─────────────────────────────────────────────
+// GIF
+// ─────────────────────────────────────────────
+
+function showGifToast(): void {
+  gifToastImg.src = currentGifPath;
+  gifToast.classList.remove("hidden");
+}
+
+function hideGifToast(): void {
+  gifToast.classList.add("hidden");
+  gifToastImg.removeAttribute("src");
+}
+
+/**
+ * Llega la canción especial.
+ * - Sin vídeo: GIF a pantalla completa.
+ * - Con vídeo: aviso pequeño; el vídeo NO se interrumpe.
+ */
+function handleGifShow(gifPath?: string): void {
+  currentGifPath = gifPath || DEFAULT_GIF;
+  gifActive = true;
+
+  if (playerActive) {
+    gifFull = false;
+    showGifToast();
+  } else {
+    gifFull = true;
+    gifEl.src = currentGifPath;
+  }
+
+  updateBodyModes();
+}
+
+function handleGifHide(): void {
+  gifActive = false;
+  gifFull = false;
+  gifEl.removeAttribute("src");
+  hideGifToast();
+  updateBodyModes();
+}
+
+gifEl.addEventListener("click", () => {
+  // El usuario decide volver: no se interrumpe nada, solo se oculta el GIF.
+  gifActive = false;
+  gifFull = false;
+  gifEl.removeAttribute("src");
+  hideGifToast();
+  updateBodyModes();
+});
+
+gifToastFull.addEventListener("click", () => {
+  if (!gifActive) return;
+  hideGifToast();
+  gifFull = true;
+  gifEl.src = currentGifPath;
+  updateBodyModes();
+});
+
+gifToastClose.addEventListener("click", () => {
+  hideGifToast();
+  gifActive = false;
+});
+
+// ─────────────────────────────────────────────
+// REPRODUCTOR
+// ─────────────────────────────────────────────
+
+function targetSeconds(state: VideoStatePayload): number {
+  const elapsed = state.paused ? 0 : Math.max(0, Date.now() - state.serverNow);
+  return (state.positionMs + elapsed) / 1000;
+}
+
+function isStream(): boolean {
+  return Boolean(lastVideoState?.stream);
+}
+
+/** Segundos del vídeo en la barra: en streaming suma el desfase de ffmpeg. */
+function absoluteTime(): number {
+  const current = videoEl.currentTime;
+  if (!Number.isFinite(current)) return 0;
+  return Math.max(0, current + (isStream() ? streamOffset : 0));
+}
+
+function streamSrc(videoId: string, startSeconds: number): string {
+  const t = Math.max(0, Math.floor(startSeconds));
+  return `/yt-stream/${encodeURIComponent(videoId)}?t=${t}`;
+}
+
+/** Recarga el flujo de YouTube desde `position` (segundos absolutos). */
+function reloadStream(position: number): void {
+  if (!currentVideo || !lastVideoState?.stream) return;
+
+  streamPendingStart = Math.max(0, position);
+  streamOffset = 0;
+  videoEl.src = streamSrc(currentVideo.episodeId, streamPendingStart);
+  videoEl.load();
+
+  if (!lastVideoState.paused) attemptPlay();
+}
+
+function updatePlayPause(paused: boolean): void {
+  playPauseBtn.textContent = paused ? "▶" : "⏸";
+  playPauseBtn.setAttribute("aria-label", paused ? "Reproducir" : "Pausar");
+}
+
+function clampVolume(value: number): number {
+  if (!Number.isFinite(value)) return 100;
+  return Math.max(0, Math.min(100, Math.round(value)));
+}
+
+function updateMuteIcon(): void {
+  const silent = videoEl.muted || videoEl.volume === 0;
+  muteBtn.textContent = silent ? "🔇" : "🔊";
+  muteBtn.setAttribute("aria-label", silent ? "Activar sonido" : "Silenciar");
+}
+
+function showAutoplay(): void {
+  autoplayOverlay.classList.remove("hidden");
+}
+
+function hideAutoplay(): void {
+  autoplayOverlay.classList.add("hidden");
+}
+
+function showPreparing(progress: number, label = "Cargando vídeo…"): void {
+  const value = Math.max(0, Math.min(100, Math.round(progress)));
+  preparingOverlay.classList.remove("hidden");
+  preparingFill.style.width = `${value}%`;
+  preparingText.textContent =
+    value >= 96 ? "Mezclando audio y vídeo…" : `${label} ${value} %`;
+}
+
+function hidePreparing(): void {
+  preparingOverlay.classList.add("hidden");
+}
+
+function attemptPlay(): void {
+  videoEl
+    .play()
+    .then(() => hideAutoplay())
+    .catch((err: unknown) => {
+      // Debug temporal; NO cambia el comportamiento de autoplay.
+      console.error("[attemptPlay] play() rejected", {
+        name: err instanceof Error ? err.name : undefined,
+        message: err instanceof Error ? err.message : String(err),
+      });
+
+      if (lastVideoState && !lastVideoState.paused) showAutoplay();
+    });
+}
+
+function updateDuration(): void {
+  const known =
+    lastVideoState?.durationMs && lastVideoState.durationMs > 0
+      ? lastVideoState.durationMs / 1000
+      : 0;
+  // En streaming el MP4 fragmentado suele tener duración desconocida
+  // (Infinity): manda la duración que nos dio yt-dlp.
+  const duration =
+    lastVideoState?.stream
+      ? known
+      : Number.isFinite(videoEl.duration) && videoEl.duration > 0
+        ? videoEl.duration
+        : known;
+
+  if (duration > 0) {
+    seekEl.max = String(duration);
+    timeDurationEl.textContent = formatTime(duration);
+  } else {
+    seekEl.max = "0";
+    timeDurationEl.textContent = "0:00";
+  }
+}
+
+function syncCurrent(state: VideoStatePayload): void {
+  if (state.stream) return;
+
+  const target = targetSeconds(state);
+
+  if (state.paused) {
+    if (!videoEl.paused) videoEl.pause();
+    if (videoEl.readyState >= 1 && Math.abs(videoEl.currentTime - target) > 1) {
+      try { videoEl.currentTime = target; } catch { /* ignorar */ }
+    }
+    return;
+  }
+
+  if (videoEl.readyState >= 1 && Math.abs(videoEl.currentTime - target) > 1.5) {
+    try { videoEl.currentTime = target; } catch { /* ignorar */ }
+  }
+
+  if (videoEl.paused) attemptPlay();
+}
+
+function isYoutubeEmbedSrc(src: string): boolean {
+  if (!src) return false;
+  // `/.proxy/youtube/embed/ID`, `/.proxy/youtube-nocookie/embed/ID`
+  if (/^\/\.proxy\/youtube(-nocookie)?\/embed\//i.test(src)) return true;
+
+  try {
+    const url = new URL(src, location.origin);
+    const host = url.hostname;
+    const isYtHost =
+      host.endsWith("youtube.com") || host.endsWith("youtube-nocookie.com");
+    return isYtHost && /\/embed\//i.test(url.pathname);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Elige el reproductor por TIPO DE FUENTE:
+ *   - `sourceType==='youtube'` + src de embed (`/.proxy/youtube/embed/...` o
+ *     `youtube.com/embed/...`) → IFrame Player API (`setPlayerMode('youtube')`).
+ *   - `sourceType==='local'` (anime) y `'direct'` → `<video>` normal.
+ *   - YouTube servido por el bot (`/yt-mem`, `/yt-stream`, `/yt`) → `<video>`.
+ */
+function playerModeFor(state: VideoStatePayload): PlayerMode {
+  if ((state.sourceType ?? "local") !== "youtube") return "local";
+  return isYoutubeEmbedSrc(state.src) ? "youtube" : "local";
+}
+
+function getYoutubePlayer(): YouTubePlayer {
+  if (youtubePlayer) return youtubePlayer;
+
+  youtubePlayer = new YouTubePlayer(ytEl, {
+    onError: (code, message) => onYoutubeError(code, message),
+    onAutoplayBlocked: () => {
+      // Discord bloquea autoplay sin gesto; ofrecemos el botón de reproducir.
+      showAutoplay();
+    },
+    onStateChange: (state) => {
+      // 1 = PLAYING, 2 = PAUSED, 0 = ENDED
+      ytPlaying = state === 1;
+      updatePlayPause(!ytPlaying);
+    },
+  });
+
+  return youtubePlayer;
+}
+
+function toggleYoutubePlayback(): void {
+  const player = getYoutubePlayer();
+  if (ytPlaying) {
+    player.pause();
+    ytPlaying = false;
+  } else {
+    player.play();
+    ytPlaying = true;
+  }
+  updatePlayPause(!ytPlaying);
+}
+
+function onYoutubeError(code: number, message?: string): void {
+  const text = message ?? ytErrorMessage(code);
+  console.error("[YouTube] onError", { code, message: text });
+  playerTitleEl.textContent = `YouTube · ${text}`;
+  // 101, 150, 153 (y 100/2/5): ofrecemos salir fuera de Discord.
+  openYoutubeBtn.classList.remove("hidden");
+  hideAutoplay();
+}
+
+function applyVideoState(state: VideoStatePayload): void {
+  lastVideoState = state;
+  const wasPlayer = playerActive;
+  playerActive = true;
+
+  // Si el GIF estaba a pantalla completa, pasa a aviso pequeño.
+  if (!wasPlayer && gifActive) {
+    gifFull = false;
+    showGifToast();
+  }
+
+  updateBodyModes();
+
+  const animeTitle = state.animeTitle ?? "Vídeo";
+  const episodeTitle = state.episodeTitle ?? state.title ?? "Vídeo";
+  playerTitleEl.textContent = `${animeTitle} · ${episodeTitle}`;
+
+  const sourceType = state.sourceType ?? "local";
+  const isYoutube = sourceType === "youtube";
+
+  if (isYoutube) {
+    currentYoutubeUrl =
+      state.externalUrl ??
+      (state.episodeId ? `https://www.youtube.com/watch?v=${state.episodeId}` : null);
+    openYoutubeBtn.classList.remove("hidden");
+  } else {
+    currentYoutubeUrl = null;
+    openYoutubeBtn.classList.add("hidden");
+  }
+
+  // ── YouTube vía IFrame Player API (`/.proxy/youtube/embed/ID`). ──
+  // El reproductor se elige por TIPO DE FUENTE: `sourceType==='youtube'` con
+  // src de embed → iframe; anime local / vídeo directo → `<video>`.
+  if (playerModeFor(state) === "youtube") {
+    setPlayerMode("youtube");
+    currentVideo = null;
+    pendingSeekSeconds = null;
+    seeking = false;
+    hideAutoplay();
+    hidePreparing();
+    videoEl.pause();
+    videoEl.removeAttribute("src");
+    videoEl.load();
+    openYoutubeBtn.classList.remove("hidden");
+
+    const id =
+      extractYoutubeId(state.src) ??
+      (state.episodeId && /^[a-zA-Z0-9_-]{11}$/.test(state.episodeId)
+        ? state.episodeId
+        : null);
+
+    if (id) {
+      const startSeconds = Math.max(0, (state.positionMs || 0) / 1000);
+      void getYoutubePlayer().load(id, startSeconds);
+    }
+    return;
+  }
+
+  // ── Anime local, vídeo directo o YouTube ya preparado. ──
+  setPlayerMode("local");
+  if (youtubePlayer) {
+    youtubePlayer.stop();
+  }
+  if (ytEl.src) ytEl.src = "";
+
+  // YouTube aún se está descargando: no hay MP4 todavía. Se muestra el
+  // progreso y NO se toca <video> (evita un 425 y un falso error).
+  if (isYoutube && state.preparing) {
+    if (currentVideo) {
+      videoEl.pause();
+      videoEl.removeAttribute("src");
+      videoEl.load();
+    }
+    currentVideo = null;
+    pendingSeekSeconds = null;
+    seeking = false;
+    hideAutoplay();
+    showPreparing(
+      state.progress ?? 0,
+      state.preparingLabel ?? "Cargando vídeo…"
+    );
+    updatePlayPause(true);
+    return;
+  }
+
+  hidePreparing();
+
+  const animeId =
+    state.animeId ??
+    (isYoutube ? "video-youtube" : sourceType === "direct" ? "video-direct" : "anime");
+  const episodeId = state.episodeId ?? state.src;
+
+  const isNew =
+    !currentVideo ||
+    currentVideo.animeId !== animeId ||
+    currentVideo.episodeId !== episodeId;
+
+  // ── YouTube en streaming: cada posición es un flujo nuevo de ffmpeg.
+  //    Se recarga solo al entrar o al hacer seek (seekSeq cambia). ──
+  if (state.stream) {
+    const seq = state.seekSeq ?? 0;
+    const needsReload = isNew || seq !== streamSeekSeq;
+
+    currentVideo = { animeId, episodeId };
+
+    if (needsReload) {
+      streamSeekSeq = seq;
+      streamRetries = 0;
+      pendingSeekSeconds = null;
+      seeking = false;
+      streamPendingStart = Math.max(0, state.positionMs / 1000);
+      streamOffset = 0;
+      hideAutoplay();
+      videoEl.preload = "auto";
+      videoEl.src = streamSrc(episodeId, streamPendingStart);
+      videoEl.load();
+    } else if (state.paused) {
+      if (!videoEl.paused) videoEl.pause();
+    } else if (videoEl.paused) {
+      attemptPlay();
+    }
+
+    updateDuration();
+    updatePlayPause(state.paused);
+    return;
+  }
+
+  streamSeekSeq = -1;
+  streamOffset = 0;
+  streamRetries = 0;
+  videoEl.preload = "metadata";
+
+  if (isNew) {
+    currentVideo = { animeId, episodeId };
+    pendingSeekSeconds = targetSeconds(state);
+    seeking = false;
+    hideAutoplay();
+    videoEl.src = state.src;
+    videoEl.load();
+  } else if (!seeking) {
+    syncCurrent(state);
+  }
+
+  updateDuration();
+  updatePlayPause(state.paused);
+}
+
+function stopLocalVideo(): void {
+  currentVideo = null;
+  lastVideoState = null;
+  pendingSeekSeconds = null;
+  seeking = false;
+  streamOffset = 0;
+  streamPendingStart = 0;
+  streamSeekSeq = -1;
+  streamRetries = 0;
+  playerActive = false;
+
+  hideAutoplay();
+  hidePreparing();
+  videoEl.pause();
+  videoEl.removeAttribute("src");
+  videoEl.load();
+  if (youtubePlayer) {
+    youtubePlayer.destroy();
+    youtubePlayer = null;
+  }
+  ytPlaying = false;
+  ytEl.src = "";
+  setPlayerMode("local");
+  currentYoutubeUrl = null;
+  openYoutubeBtn.classList.add("hidden");
+  playerTitleEl.textContent = "";
+  closeDrawer();
+
+  if (gifActive) {
+    gifFull = true;
+    gifEl.src = currentGifPath;
+  } else {
+    gifFull = false;
+  }
+
+  updateBodyModes();
+}
+
+function togglePlay(): void {
+  // En modo YouTube-iframe, reproducir/pausar va por la IFrame Player API.
+  if (playerMode === "youtube") {
+    toggleYoutubePlayback();
+    return;
+  }
+  if (!currentVideo || playerMode !== "local") return;
+
+  // Si el flujo de YouTube se cortó, un clic lo recarga en la posición actual.
+  if (lastVideoState?.stream && videoEl.error) {
+    send({ type: "videoResume" });
+    reloadStream(targetSeconds(lastVideoState));
+    return;
+  }
+
+  if (videoEl.paused) {
+    send({ type: "videoResume" });
+    attemptPlay();
+  } else {
+    videoEl.pause();
+    send({ type: "videoPause" });
+  }
+}
+
+// Eventos del elemento <video>
+videoEl.addEventListener("loadedmetadata", () => {
+  // Streaming: ffmpeg arranca en ?t= y normalmente reinicia a 0; guarda el
+  // desfase para que la barra y el tiempo muestren la posición real.
+  if (lastVideoState?.stream) {
+    const base = Number.isFinite(videoEl.currentTime) ? videoEl.currentTime : 0;
+    streamOffset = Math.max(0, streamPendingStart - base);
+  }
+
+  if (pendingSeekSeconds !== null) {
+    const duration = videoEl.duration;
+    let target = pendingSeekSeconds;
+
+    if (Number.isFinite(duration) && duration > 0) {
+      target = Math.min(target, Math.max(0, duration - 0.4));
+    }
+
+    try { videoEl.currentTime = target; } catch { /* ignorar */ }
+    pendingSeekSeconds = null;
+  }
+
+  updateDuration();
+
+  if (lastVideoState && !lastVideoState.paused) attemptPlay();
+});
+
+videoEl.addEventListener("timeupdate", () => {
+  const current = absoluteTime();
+  if (!Number.isFinite(current)) return;
+
+  if (!seeking) {
+    seekEl.value = String(current);
+    timeCurrentEl.textContent = formatTime(current);
+  }
+
+  if (!currentVideo || pendingSeekSeconds !== null) return;
+
+  const now = Date.now();
+  if (now - lastSaveAt >= SAVE_EVERY_MS) {
+    lastSaveAt = now;
+    saveProgress(currentVideo.animeId, currentVideo.episodeId, current);
+  }
+});
+
+videoEl.addEventListener("play", () => {
+  streamRetries = 0;
+  updatePlayPause(false);
+});
+
+videoEl.addEventListener("pause", () => {
+  updatePlayPause(true);
+  const current = absoluteTime();
+  if (currentVideo && pendingSeekSeconds === null && Number.isFinite(current)) {
+    saveProgress(currentVideo.animeId, currentVideo.episodeId, current);
+  }
+});
+
+videoEl.addEventListener("ended", () => {
+  if (!currentVideo) return;
+  const ended = { animeId: currentVideo.animeId, episodeId: currentVideo.episodeId };
+  clearProgress(ended.animeId, ended.episodeId);
+  // El servidor decide: siguiente episodio o volver al menú si era el último.
+  send({ type: "videoEnded", ...ended });
+});
+
+videoEl.addEventListener("error", () => {
+  if (!currentVideo) return;
+
+  const code = videoEl.error?.code;
+  console.warn(
+    "[Activity] Error al reproducir el vídeo",
+    code,
+    videoEl.error?.message,
+    videoEl.currentSrc
+  );
+
+  // Streaming: un corte del flujo o un fallo al arrancar ffmpeg es
+  // recuperable. Reintenta desde la posición actual antes de rendirse.
+  if (lastVideoState?.stream && streamRetries < 2) {
+    streamRetries += 1;
+    const position = Math.max(0, targetSeconds(lastVideoState));
+    playerTitleEl.textContent = `Reconectando vídeo… (${streamRetries}/2)`;
+
+    window.setTimeout(() => {
+      if (!lastVideoState?.stream || !currentVideo) return;
+      reloadStream(position);
+    }, 600);
+    return;
+  }
+
+  playerTitleEl.textContent =
+    code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED
+      ? `Formato no soportado o URL no reproducible. (código ${code ?? "?"})`
+      : `No se pudo reproducir este vídeo. (código ${code ?? "?"})`;
+});
+
+videoEl.addEventListener("click", togglePlay);
+
+// Controles
+playPauseBtn.addEventListener("click", togglePlay);
+
+seekEl.addEventListener("input", () => {
+  seeking = true;
+  timeCurrentEl.textContent = formatTime(Number(seekEl.value));
+});
+
+seekEl.addEventListener("change", () => {
+  seeking = false;
+  const position = Number(seekEl.value);
+  if (!Number.isFinite(position)) return;
+
+  seekEl.value = String(position);
+  timeCurrentEl.textContent = formatTime(position);
+
+  // En streaming no se puede seekear el flujo en curso: se pide al
+  // servidor y todos recargan /yt-stream desde esa posición.
+  if (lastVideoState?.stream) {
+    if (currentVideo) {
+      send({ type: "videoSeek", positionMs: Math.round(position * 1000) });
+      saveProgress(currentVideo.animeId, currentVideo.episodeId, position);
+    }
+    return;
+  }
+
+  try { videoEl.currentTime = position; } catch { /* ignorar */ }
+
+  if (currentVideo) {
+    send({ type: "videoSeek", positionMs: Math.round(position * 1000) });
+    saveProgress(currentVideo.animeId, currentVideo.episodeId, position);
+  }
+});
+
+muteBtn.addEventListener("click", () => {
+  videoEl.muted = !videoEl.muted;
+  updateMuteIcon();
+});
+
+// Volumen entre 0 y 100 (0 silencia, 100 máximo). Es local de cada cliente.
+volumeEl.addEventListener("input", () => {
+  const percent = clampVolume(Number(volumeEl.value));
+  volumeEl.value = String(percent);
+  videoEl.volume = percent / 100;
+
+  // Ajustar el volumen por encima de 0 reactiva el sonido si estaba muteado.
+  if (percent > 0 && videoEl.muted) videoEl.muted = false;
+
+  updateMuteIcon();
+});
+
+videoEl.addEventListener("volumechange", updateMuteIcon);
+
+startBtn.addEventListener("click", () => {
+  hideAutoplay();
+
+  // YouTube-iframe: el gesto del usuario permite play().
+  if (playerMode === "youtube") {
+    // Debug temporal; NO espera readiness ni cambia el flujo.
+    console.log("[startBtn] youtube isReady", {
+      isReady: getYoutubePlayer().isReady(),
+      playerMode,
+      youtubeMode,
+      sourceType: lastVideoState?.sourceType ?? null,
+    });
+
+    getYoutubePlayer().play();
+    ytPlaying = true;
+    updatePlayPause(false);
+    return;
+  }
+
+  if (lastVideoState?.stream) {
+    if (videoEl.error) reloadStream(targetSeconds(lastVideoState));
+    else attemptPlay();
+    return;
+  }
+  if (lastVideoState && !lastVideoState.paused) {
+    try { videoEl.currentTime = targetSeconds(lastVideoState); } catch { /* ignorar */ }
+  }
+  videoEl.play().catch((err: unknown) => {
+    // Debug temporal; NO cambia el comportamiento de autoplay.
+    console.error("[startBtn] videoEl.play() rejected", {
+      name: err instanceof Error ? err.name : undefined,
+      message: err instanceof Error ? err.message : String(err),
+    });
+
+    showAutoplay();
+  });
+});
+
+async function openYoutubeExternal(): Promise<void> {
+  const url = currentYoutubeUrl;
+  if (!url) return;
+
+  try {
+    if (discordSdk) {
+      await discordSdk.commands.openExternalLink({ url });
+      return;
+    }
+  } catch (err) {
+    console.warn("[Activity] openExternalLink falló, uso window.open:", err);
+  }
+
+  try {
+    window.open(url, "_blank", "noopener,noreferrer");
+  } catch (err) {
+    console.warn("[Activity] No se pudo abrir YouTube externo:", err);
+  }
+}
+
+openYoutubeBtn.addEventListener("click", () => {
+  void openYoutubeExternal();
+});
+
+closeVideoBtn.addEventListener("click", () => {
+  if (currentVideo) {
+    saveProgress(currentVideo.animeId, currentVideo.episodeId, absoluteTime());
+  }
+  send({ type: "videoStop" });
+  stopLocalVideo();
+});
+
+libraryBtn.addEventListener("click", () => {
+  drawerEl.classList.remove("hidden");
+  renderLibrary();
+});
+
+closeDrawerBtn.addEventListener("click", () => closeDrawer());
+refreshBtn.addEventListener("click", () => void refreshLibrary());
+
+function closeDrawer(): void {
+  drawerEl.classList.add("hidden");
+}
+
+// ─────────────────────────────────────────────
+// PANTALLA COMPLETA
+// ─────────────────────────────────────────────
+
+function updateFullscreenIcon(): void {
+  const active = Boolean(document.fullscreenElement);
+  fullscreenBtn.textContent = active ? "⤡" : "⛶";
+  fullscreenBtn.setAttribute(
+    "aria-label",
+    active ? "Salir de pantalla completa" : "Pantalla completa"
+  );
+}
+
+async function toggleFullscreen(): Promise<void> {
+  try {
+    if (document.fullscreenElement) {
+      await document.exitFullscreen();
+      return;
+    }
+
+    try {
+      await playerEl.requestFullscreen();
+    } catch {
+      // Si el contenedor no puede, intenta con el vídeo.
+      await videoEl.requestFullscreen();
+    }
+  } catch (err) {
+    console.warn("[Activity] No se pudo cambiar a pantalla completa:", err);
+  }
+}
+
+fullscreenBtn.addEventListener("click", () => {
+  void toggleFullscreen();
+});
+
+document.addEventListener("fullscreenchange", updateFullscreenIcon);
+
+// ─────────────────────────────────────────────
+// MENÚ: ANIME vs VÍDEO
+// ─────────────────────────────────────────────
+
+function setActiveTab(tab: "anime" | "video"): void {
+  const anime = tab === "anime";
+
+  tabAnimeBtn.classList.toggle("active", anime);
+  tabVideoBtn.classList.toggle("active", !anime);
+  tabAnimeBtn.setAttribute("aria-selected", String(anime));
+  tabVideoBtn.setAttribute("aria-selected", String(!anime));
+  animePaneEl.classList.toggle("hidden", !anime);
+  videoPaneEl.classList.toggle("hidden", anime);
+}
+
+function setVideoSource(source: "youtube" | "direct"): void {
+  videoSource = source;
+
+  const youtube = source === "youtube";
+  srcYoutubeBtn.classList.toggle("active", youtube);
+  srcDirectBtn.classList.toggle("active", !youtube);
+  srcYoutubeBtn.setAttribute("aria-pressed", String(youtube));
+  srcDirectBtn.setAttribute("aria-pressed", String(!youtube));
+  videoModeEl.classList.toggle("hidden", !youtube);
+
+  if (youtube) {
+    videoUrlLabelEl.textContent = "URL de YouTube";
+    videoUrlEl.placeholder = "https://www.youtube.com/watch?v=...";
+  } else {
+    videoUrlLabelEl.textContent = "URL del vídeo directo";
+    videoUrlEl.placeholder = "https://.../video.mp4";
+  }
+
+  videoUrlEl.value = "";
+  clearVideoError();
+  updateVideoHint();
+}
+
+function setYoutubeMode(mode: "stream" | "download" | "iframe"): void {
+  youtubeMode = mode;
+  const stream = mode === "stream";
+  const iframe = mode === "iframe";
+
+  modeStreamBtn.classList.toggle("active", stream);
+  modeDownloadBtn.classList.toggle("active", mode === "download");
+  modeIframeBtn.classList.toggle("active", iframe);
+  modeStreamBtn.setAttribute("aria-pressed", String(stream));
+  modeDownloadBtn.setAttribute("aria-pressed", String(mode === "download"));
+  modeIframeBtn.setAttribute("aria-pressed", String(iframe));
+
+  updateVideoHint();
+}
+
+function updateVideoHint(): void {
+  if (videoSource === "direct") {
+    videoHintEl.textContent =
+      "URL directa a un MP4/WebM (no una página web) o ruta /media/... servida por Aiko.";
+    return;
+  }
+
+  videoHintEl.textContent =
+    youtubeMode === "stream"
+      ? "Rápido: se reproduce al momento sin descargar nada. Buscar tarda un par de segundos."
+      : "Calidad: se descarga y se mezcla en el servidor; tarda más y ocupa disco.";
+}
+
+function showVideoError(message: string): void {
+  videoErrorEl.textContent = message;
+}
+
+function clearVideoError(): void {
+  videoErrorEl.textContent = "";
+}
+
+// extractYoutubeId vive en `./youtube-player` (watch?v=, youtu.be, shorts,
+// embed, youtube-nocookie, `/.proxy/youtube/embed/...`, ID pelado).
+
+function isDirectVideoUrl(raw: string): boolean {
+  const value = raw.trim();
+  if (!value) return false;
+
+  // Una URL de YouTube NO es un archivo de vídeo directo: va al reproductor
+  // YouTube (iframe), no a `<video src=...>` (eso da MEDIA_ERR_SRC_NOT_SUPPORTED, código 4).
+  if (extractYoutubeId(value)) return false;
+
+  // Ruta ya servida por nuestro Express.
+  if (value.startsWith("/media/")) return true;
+
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" || url.protocol === "http:";
+  } catch {
+    return false;
+  }
+}
+
+function titleFromUrl(raw: string): string {
+  try {
+    const url = new URL(raw);
+    const last = decodeURIComponent(url.pathname).split("/").filter(Boolean).pop();
+    if (!last) return url.hostname;
+    return last.replace(/\.[a-z0-9]+$/i, "").replace(/[_-]+/g, " ") || url.hostname;
+  } catch {
+    return raw.slice(0, 80);
+  }
+}
+
+function startVideoFromInput(): void {
+  const raw = videoUrlEl.value.trim();
+
+  if (!raw) {
+    showVideoError("Pega una URL.");
+    return;
+  }
+
+  clearVideoError();
+
+  if (videoSource === "youtube") {
+    const id = extractYoutubeId(raw);
+    if (!id) {
+      showVideoError("No reconozco una URL/ID de YouTube.");
+      return;
+    }
+
+    // Modo iframe: NO pasa por el servidor del bot; usa la IFrame Player API
+    // con `/.proxy/youtube/embed/ID`. El reproductor se elige por sourceType.
+    if (youtubeMode === "iframe") {
+      applyVideoState({
+        type: "video",
+        sourceType: "youtube",
+        animeId: "video-youtube",
+        episodeId: id,
+        animeTitle: "YouTube",
+        episodeTitle: id,
+        title: id,
+        // src proxificado; playerModeFor() lo detecta y usa el iframe.
+        src: youtubeEmbedSrc(id),
+        positionMs: 0,
+        paused: false,
+        preparing: false,
+        externalUrl: `https://www.youtube.com/watch?v=${id}`,
+        serverNow: Date.now(),
+      });
+      return;
+    }
+
+    send({
+      type: "videoPlay",
+      sourceType: "youtube",
+      url: raw,
+      playMode: youtubeMode,
+    });
+    return;
+  }
+
+  if (!isDirectVideoUrl(raw)) {
+    showVideoError("Necesito una URL directa a MP4/WebM (https://…) o /media/…");
+    return;
+  }
+
+  send({
+    type: "videoPlay",
+    sourceType: "direct",
+    src: raw,
+    url: raw,
+    title: raw.startsWith("/media/") ? raw : titleFromUrl(raw),
+  });
+}
+
+tabAnimeBtn.addEventListener("click", () => setActiveTab("anime"));
+tabVideoBtn.addEventListener("click", () => setActiveTab("video"));
+srcYoutubeBtn.addEventListener("click", () => setVideoSource("youtube"));
+srcDirectBtn.addEventListener("click", () => setVideoSource("direct"));
+modeStreamBtn.addEventListener("click", () => setYoutubeMode("stream"));
+modeDownloadBtn.addEventListener("click", () => setYoutubeMode("download"));
+modeIframeBtn.addEventListener("click", () => setYoutubeMode("iframe"));
+openVideoBtn.addEventListener("click", startVideoFromInput);
+
+videoUrlEl.addEventListener("keydown", (event) => {
+  if (event.key === "Enter") {
+    event.preventDefault();
+    startVideoFromInput();
+  }
+});
+
+videoUrlEl.addEventListener("input", clearVideoError);
+
+window.addEventListener("beforeunload", () => {
+  if (currentVideo) {
+    saveProgress(currentVideo.animeId, currentVideo.episodeId, absoluteTime());
+  }
+});
+
+// ─────────────────────────────────────────────
+// CLIENT ID
+// ─────────────────────────────────────────────
+// 1) En build: import.meta.env.VITE_CLIENT_ID.
+// 2) Si no está, se lo pedimos a Express (/config.json) leyendo CLIENT_ID
+//    del .env del bot. El client ID es público, no es un secreto.
+
+async function resolveClientId(): Promise<string> {
+  const fromEnv = (import.meta.env.VITE_CLIENT_ID as string | undefined)?.trim();
+  if (fromEnv) return fromEnv;
+
+  const res = await fetch("/config.json", { cache: "no-store" });
+  if (!res.ok) {
+    throw new Error(`No se pudo leer /config.json (HTTP ${res.status})`);
+  }
+
+  const data = (await res.json()) as { clientId?: string };
+  const clientId = data.clientId?.trim();
+
+  if (!clientId) {
+    throw new Error(
+      "Falta el client ID. Define VITE_CLIENT_ID o CLIENT_ID en el .env del bot."
+    );
+  }
+
+  return clientId;
+}
+
+// ─────────────────────────────────────────────
+// WEBSOCKET (con reconexión exponencial)
+// ─────────────────────────────────────────────
+
+function send(data: unknown): void {
+  if (socket && socket.readyState === WebSocket.OPEN) {
+    socket.send(JSON.stringify(data));
+  }
+}
+
+function buildSocketUrl(guildId: string): string {
+  // Discord eliminó el prefijo /.proxy/ de las rutas de Activity.
+  // Las peticiones van directas al mapping raíz (/) del túnel.
+  const protocol = location.protocol === "https:" ? "wss:" : "ws:";
+  return `${protocol}//${location.host}/ws?guild=${encodeURIComponent(guildId)}`;
+}
+
+function scheduleReconnect(): void {
+  if (reconnectTimer !== null) return;
+
+  const delay = Math.min(RECONNECT_BASE_MS * 2 ** attempt, RECONNECT_MAX_MS);
+  attempt += 1;
+
+  setStatus(`Reconectando en ${Math.ceil(delay / 1000)} s…`, true);
+
+  reconnectTimer = window.setTimeout(() => {
+    reconnectTimer = null;
+    connect(currentGuildId);
+  }, delay);
+}
+
+function handleMessage(raw: string): void {
+  let message: ServerMessage;
+
+  try {
+    message = JSON.parse(raw) as ServerMessage;
+  } catch {
+    return;
+  }
+
+  if (!message || typeof message !== "object") return;
+
+  switch (message.type) {
+    case "show":
+      handleGifShow(message.gif);
+      break;
+    case "hide":
+      handleGifHide();
+      break;
+    case "library":
+      if (Array.isArray(message.animes)) {
+        library = message.animes;
+        renderLibrary();
+      }
+      break;
+    case "video":
+      applyVideoState(message);
+      break;
+    case "videoStop":
+      stopLocalVideo();
+      break;
+    case "videoError":
+      console.warn("[Activity] Error del servidor:", message.message);
+      hidePreparing();
+      stopLocalVideo();
+      setActiveTab("video");
+      showVideoError(message.message || "No se pudo reproducir.");
+      break;
+    default:
+      break;
+  }
+}
+
+function connect(guildId: string): void {
+  if (!guildId) {
+    setStatus("Sin guild: abre la Actividad desde un canal de voz.", true);
+    return;
+  }
+
+  currentGuildId = guildId;
+
+  try {
+    socket = new WebSocket(buildSocketUrl(guildId));
+  } catch (err) {
+    console.warn("[Activity] No se pudo crear el WebSocket:", err);
+    scheduleReconnect();
+    return;
+  }
+
+  socket.addEventListener("open", () => {
+    attempt = 0;
+    setStatus("Conectado.");
+  });
+
+  socket.addEventListener("message", (event) => {
+    if (typeof event.data === "string") handleMessage(event.data);
+  });
+
+  socket.addEventListener("error", () => {
+    // El evento "close" se encarga de la reconexión.
+  });
+
+  socket.addEventListener("close", () => {
+    socket = null;
+    scheduleReconnect();
+  });
+}
+
+// ─────────────────────────────────────────────
+// ARRANQUE
+// ─────────────────────────────────────────────
+
+async function main(): Promise<void> {
+  hideGifToast();
+  updateBodyModes();
+  setActiveTab("anime");
+  setVideoSource("youtube");
+  setYoutubeMode("stream");
+  setStatus("Conectando con Discord…");
+
+  const clientId = await resolveClientId();
+  discordSdk = new DiscordSDK(clientId);
+
+  await discordSdk.ready();
+
+  // Discord proxy + CSP: reescribe fetch/XHR/src hacia `/.proxy/...` y
+  // registra violaciones CSP y fetch bloqueados. DEBE ir tras ready().
+  applyUrlMappings();
+
+  // Panel de depuración: ?debug=1 o triple clic en el título.
+  // Sólo observa; NO cambia la lógica de reproducción.
+  initDebugPanel({
+    videoEl,
+    ytEl,
+    titleEl: playerTitleEl,
+    getSnapshot: () => ({
+      playerMode,
+      youtubeMode,
+      sourceType: lastVideoState?.sourceType ?? null,
+    }),
+  });
+
+  const guildId = discordSdk.guildId ?? "";
+
+  if (!guildId) {
+    setStatus("Abre esta Actividad desde un canal de voz.", true);
+    return;
+  }
+
+  connect(guildId);
+}
+
+main().catch((err) => {
+  console.error("[Activity] Error de arranque:", err);
+  setStatus("No se pudo iniciar la Actividad. Revisa la consola.", true);
+});

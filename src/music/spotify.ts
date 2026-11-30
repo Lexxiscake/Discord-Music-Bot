@@ -1,31 +1,112 @@
-import SpotifyWebApi from "spotify-web-api-node";
 import { SpotifyMeta } from "./queue";
 
 const nodeFetch = require("node-fetch");
 
 // ─────────────────────────────────────────────
-// CLIENTES
+// CONFIGURACIÓN / TOKENS
 // ─────────────────────────────────────────────
 
-// Cliente oficial (Web API) — para playlists completas sin límite de 100
-const spotifyApi = new SpotifyWebApi({
-  clientId:     process.env.SPOTIFY_CLIENT_ID,
-  clientSecret: process.env.SPOTIFY_CLIENT_SECRET,
-});
+const SPOTIFY_CLIENT_ID     = process.env.SPOTIFY_CLIENT_ID?.trim();
+const SPOTIFY_CLIENT_SECRET = process.env.SPOTIFY_CLIENT_SECRET?.trim();
+const SPOTIFY_REFRESH_TOKEN = process.env.SPOTIFY_REFRESH_TOKEN?.trim();
 
-// Fallback scraping — para cuando la Web API devuelve 403
-const { getData: scrapGetData, getTracks: scrapGetTracks } =
-  require("spotify-url-info")(nodeFetch);
+const HAS_CREDENTIALS = Boolean(SPOTIFY_CLIENT_ID && SPOTIFY_CLIENT_SECRET);
+const HAS_USER_AUTH   = Boolean(HAS_CREDENTIALS && SPOTIFY_REFRESH_TOKEN);
 
+let accessToken   = "";
 let tokenExpiresAt = 0;
 
-async function ensureToken(): Promise<void> {
-  if (Date.now() < tokenExpiresAt - 30_000) return;
-  const data = await spotifyApi.clientCredentialsGrant();
-  spotifyApi.setAccessToken(data.body.access_token);
-  tokenExpiresAt = Date.now() + data.body.expires_in * 1000;
-  console.log("[Spotify] Token renovado, válido por", data.body.expires_in, "s");
+interface SpotifyApiError extends Error {
+  statusCode?: number;
+  body?: any;
 }
+
+function makeApiError(statusCode: number, body: any): SpotifyApiError {
+  const err = new Error(
+    body?.error?.message || body?.error_description || `Spotify API ${statusCode}`
+  ) as SpotifyApiError;
+  err.statusCode = statusCode;
+  err.body = body;
+  return err;
+}
+
+async function ensureToken(): Promise<string> {
+  if (!HAS_CREDENTIALS) {
+    throw new Error("SPOTIFY_CLIENT_ID / SPOTIFY_CLIENT_SECRET no configurados");
+  }
+
+  if (accessToken && Date.now() < tokenExpiresAt - 30_000) {
+    return accessToken;
+  }
+
+  const params = new URLSearchParams();
+
+  if (HAS_USER_AUTH) {
+    params.set("grant_type", "refresh_token");
+    params.set("refresh_token", SPOTIFY_REFRESH_TOKEN!);
+  } else {
+    params.set("grant_type", "client_credentials");
+  }
+
+  const basic = Buffer.from(
+    `${SPOTIFY_CLIENT_ID}:${SPOTIFY_CLIENT_SECRET}`
+  ).toString("base64");
+
+  const res = await nodeFetch("https://accounts.spotify.com/api/token", {
+    method: "POST",
+    headers: {
+      Authorization: `Basic ${basic}`,
+      "Content-Type": "application/x-www-form-urlencoded",
+    },
+    body: params.toString(),
+  });
+
+  const data: any = await res.json().catch(() => ({}));
+
+  if (!res.ok) {
+    throw makeApiError(res.status, data);
+  }
+
+  accessToken    = data.access_token;
+  tokenExpiresAt = Date.now() + (data.expires_in ?? 3600) * 1000;
+
+  if (data.refresh_token && data.refresh_token !== SPOTIFY_REFRESH_TOKEN) {
+    console.warn(
+      "[Spotify] Spotify emitió un refresh_token nuevo. " +
+      "Actualiza SPOTIFY_REFRESH_TOKEN en .env con:\n" + data.refresh_token
+    );
+  }
+
+  console.log(
+    `[Spotify] Token ${HAS_USER_AUTH ? "de usuario" : "de cliente"} renovado ` +
+    `(${data.expires_in ?? 3600}s)`
+  );
+
+  return accessToken;
+}
+
+async function spotifyGet(path: string): Promise<any> {
+  const token = await ensureToken();
+
+  const res = await nodeFetch(`https://api.spotify.com/v1${path}`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+
+  const data: any = await res.json().catch(() => ({}));
+
+  if (!res.ok) {
+    throw makeApiError(res.status, data);
+  }
+
+  return data;
+}
+
+// ─────────────────────────────────────────────
+// FALLBACK — spotify-url-info (scraping)
+// ─────────────────────────────────────────────
+
+const { getData: scrapGetData, getTracks: scrapGetTracks } =
+  require("spotify-url-info")(nodeFetch);
 
 // ─────────────────────────────────────────────
 // VALIDACIÓN DE ARTISTAS
@@ -72,7 +153,6 @@ function parseUrl(url: string): { type: "track" | "playlist" | "album"; id: stri
   // Soporta URLs con y sin prefijo de idioma:
   //   open.spotify.com/track/ID
   //   open.spotify.com/intl-es/track/ID
-  //   open.spotify.com/intl-pt/playlist/ID
   //   spotify:track:ID
   // También limpia el query string (?si=xxx) antes de parsear
   const clean = url.split("?")[0];
@@ -88,106 +168,111 @@ function parseUrl(url: string): { type: "track" | "playlist" | "album"; id: stri
 // ─────────────────────────────────────────────
 
 async function apiGetTrack(id: string): Promise<SpotifyResult> {
-  await ensureToken();
-  const res    = await spotifyApi.getTrack(id);
-  const track  = res.body;
-  const name   = track.name?.trim();
+  const track = await spotifyGet(`/tracks/${id}`);
+  const name  = track.name?.trim();
   if (!name) throw new Error("Track sin nombre");
+
   const artist = extractArtistFromObjects(track.artists ?? []);
   return { name, total: 1, tracks: [{ name, artist }] };
 }
 
 // ─────────────────────────────────────────────
-// WEB API — PLAYLIST (paginación completa)
+// WEB API — PLAYLIST
+// Endpoint nuevo: /playlists/{id}/items
+// Solo devuelve items de playlists propias o colaborativas.
 // ─────────────────────────────────────────────
 
-async function apiGetPlaylist(id: string): Promise<SpotifyResult> {
-  await ensureToken();
-
-  const [playlistRes, firstPage] = await Promise.all([
-    spotifyApi.getPlaylist(id, { fields: "name,tracks.total" } as any),
-    spotifyApi.getPlaylistTracks(id, { limit: 100, offset: 0 }),
-  ]);
-
-  const playlistName = playlistRes.body.name ?? "Playlist";
-  const total        = firstPage.body.total;
+function extractMetasFromItems(items: any[]): SpotifyMeta[] {
   const metas: SpotifyMeta[] = [];
 
-  for (const item of firstPage.body.items) {
-    const t = item?.track as any;
+  for (const entry of items) {
+    // Formato nuevo: entry.item | formato antiguo: entry.track
+    const t = entry?.item ?? entry?.track;
     if (!t || t.type !== "track" || !t.name?.trim()) continue;
+
     metas.push({
       name:   t.name.trim(),
       artist: extractArtistFromObjects(t.artists ?? []),
     });
   }
 
-  // Paginación: Spotify devuelve máx 100 por request
-  let offset = 100;
-  while (offset < total) {
-    await ensureToken();
-    const page = await spotifyApi.getPlaylistTracks(id, { limit: 100, offset });
-    for (const item of page.body.items) {
-      const t = item?.track as any;
-      if (!t || t.type !== "track" || !t.name?.trim()) continue;
-      metas.push({
-        name:   t.name.trim(),
-        artist: extractArtistFromObjects(t.artists ?? []),
-      });
-    }
-    offset += 100;
+  return metas;
+}
+
+async function apiGetPlaylist(id: string): Promise<SpotifyResult> {
+  const playlist = await spotifyGet(`/playlists/${id}`);
+  const name     = playlist.name?.trim() || "Playlist";
+
+  // Formato nuevo: items.total | formato antiguo: tracks.total
+  let total = playlist.items?.total ?? playlist.tracks?.total ?? 0;
+
+  const metas: SpotifyMeta[] = [];
+  const limit = 50; // máximo permitido por el endpoint /items
+  let offset  = 0;
+
+  while (true) {
+    const page = await spotifyGet(
+      `/playlists/${id}/items?limit=${limit}&offset=${offset}`
+    );
+
+    const items = Array.isArray(page.items) ? page.items : [];
+    metas.push(...extractMetasFromItems(items));
+
+    total   = page.total ?? total;
+    offset += items.length;
+
     console.log(`[Spotify API] Playlist ${id}: ${metas.length}/${total}`);
+
+    if (items.length === 0 || offset >= total) break;
   }
 
-  return { name: playlistName, total, tracks: metas };
+  return { name, total, tracks: metas };
 }
 
 // ─────────────────────────────────────────────
-// WEB API — ALBUM (paginación completa)
+// WEB API — ALBUM
+// Los álbumes siguen siendo catálogo público.
 // ─────────────────────────────────────────────
 
 async function apiGetAlbum(id: string): Promise<SpotifyResult> {
-  await ensureToken();
-  const res         = await spotifyApi.getAlbum(id);
-  const album       = res.body;
-  const total       = album.tracks.total;
+  const album       = await spotifyGet(`/albums/${id}`);
   const albumArtist = extractArtistFromObjects(album.artists ?? []);
+  const total       = album.tracks?.total ?? album.total_tracks ?? 0;
   const metas: SpotifyMeta[] = [];
 
-  for (const t of album.tracks.items) {
-    if (!t.name?.trim()) continue;
-    metas.push({
-      name:   t.name.trim(),
-      artist: extractArtistFromObjects(t.artists ?? []) || albumArtist,
-    });
-  }
+  const limit = 50;
+  let offset  = 0;
 
-  let offset = album.tracks.items.length;
   while (offset < total) {
-    await ensureToken();
-    const page = await spotifyApi.getAlbumTracks(id, { limit: 50, offset });
-    for (const t of page.body.items) {
-      if (!t.name?.trim()) continue;
+    const page = await spotifyGet(
+      `/albums/${id}/tracks?limit=${limit}&offset=${offset}`
+    );
+
+    const items = Array.isArray(page.items) ? page.items : [];
+
+    for (const t of items) {
+      if (!t?.name?.trim()) continue;
       metas.push({
         name:   t.name.trim(),
         artist: extractArtistFromObjects(t.artists ?? []) || albumArtist,
       });
     }
-    offset += 50;
+
+    offset += items.length;
     console.log(`[Spotify API] Album ${id}: ${metas.length}/${total}`);
+
+    if (items.length === 0) break;
   }
 
-  return { name: album.name, total, tracks: metas };
+  return { name: album.name ?? "Album", total, tracks: metas };
 }
 
 // ─────────────────────────────────────────────
-// FALLBACK — spotify-url-info (scraping)
-// Úsase cuando la Web API devuelve 403 (playlist privada
-// o usuario no añadido en Development Mode)
+// FALLBACK — scraping
 // ─────────────────────────────────────────────
 
 async function scrapingFallback(url: string): Promise<SpotifyResult> {
-  console.warn("[Spotify] Web API falló con 403 → usando scraping como fallback");
+  console.warn("[Spotify] Resolviendo vía scraping (sin Web API o sin permisos)");
 
   const [rawTracks, meta] = await Promise.all([
     scrapGetTracks(url),
@@ -217,6 +302,14 @@ async function scrapingFallback(url: string): Promise<SpotifyResult> {
     metas.push({ name, artist });
   }
 
+  if (metas.length >= 100) {
+    console.warn(
+      "[Spotify] El scraping devolvió 100 pistas (límite). " +
+      "Para playlists mayores, autoriza tu cuenta con `npm run spotify-auth` " +
+      "y usa una playlist propia o colaborativa."
+    );
+  }
+
   return {
     name:   meta?.name ?? meta?.title ?? "Spotify",
     total:  meta?.tracks?.total ?? metas.length,
@@ -232,13 +325,20 @@ async function scrapingFallback(url: string): Promise<SpotifyResult> {
  * Resuelve cualquier URL de Spotify.
  *
  * Estrategia:
- * 1. Intenta con la Web API oficial (paginación completa, sin límite de 100)
- * 2. Si falla con 403 (playlist privada / dev mode) → cae a scraping
- * 3. Si falla por otro motivo → lanza el error
+ * 1. Sin credenciales → scraping.
+ * 2. Con credenciales → Web API oficial.
+ *    - Track/album: catálogo público (funciona con client credentials).
+ *    - Playlist: requiere OAuth de usuario y que la playlist sea propia
+ *      o colaborativa (política de Spotify desde febrero 2026).
+ * 3. Si la API responde 401/403/404 → scraping (máximo 100 pistas).
  */
 export async function resolveSpotifyUrl(url: string): Promise<SpotifyResult> {
   const parsed = parseUrl(url);
   if (!parsed) throw new Error(`URL de Spotify no reconocida: ${url}`);
+
+  if (!HAS_CREDENTIALS) {
+    return scrapingFallback(url);
+  }
 
   try {
     switch (parsed.type) {
@@ -247,10 +347,17 @@ export async function resolveSpotifyUrl(url: string): Promise<SpotifyResult> {
       case "album":    return await apiGetAlbum(parsed.id);
     }
   } catch (err: any) {
-    // 403 = Development Mode sin acceso → fallback a scraping
-    if (err?.statusCode === 403 || err?.body?.error?.status === 403) {
+    const status = err?.statusCode ?? err?.body?.error?.status;
+
+    if (status === 401 || status === 403 || status === 404) {
+      console.warn(
+        `[Spotify] API ${status} para ${parsed.type}. ` +
+        "Spotify solo permite leer items de playlists propias/colaborativas " +
+        "con OAuth de usuario. Usando scraping (máx. 100 pistas)."
+      );
       return scrapingFallback(url);
     }
+
     throw err;
   }
 }

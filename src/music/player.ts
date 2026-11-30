@@ -1,20 +1,22 @@
 import { Shoukaku, Track, Player } from "shoukaku";
-import { Client, TextChannel, VoiceBasedChannel } from "discord.js";
+import { TextChannel, VoiceBasedChannel } from "discord.js";
 import { queues, GuildQueue, QueueItem, SpotifyMeta } from "./queue";
 import { resolveSpotifyUrl } from "./spotify";
+import { notifySpecialSong, notifyStop } from "../activity/server";
+import { matchSpecialSong } from "../activity/specialSongs";
 
 // ─────────────────────────────────────────────
 // CONSTANTES
 // ─────────────────────────────────────────────
 
-const MAX_QUEUE_SIZE      = 100;
+const MAX_QUEUE_SIZE      = 500;
 const AUTO_DISCONNECT_MS  = 3 * 60 * 1000; // 3 minutos sin actividad → desconectar
 
 // ─────────────────────────────────────────────
 // CACHÉ DE RESOLUCIONES
 // Evita llamar a Lavalink dos veces por la misma query.
 // Clave: query string → Track resuelto
-// TTL: 30 minutos (las URLs de YouTube expiran)
+// TTL: 30 minutos
 // ─────────────────────────────────────────────
 
 interface CacheEntry {
@@ -56,21 +58,33 @@ setInterval(() => {
 
 const disconnectTimers = new Map<string, NodeJS.Timeout>();
 
-function scheduleDisconnect(
-  guildId: string,
-  shoukaku: Shoukaku,
-  textChannel: TextChannel
-): void {
+async function safeSend(
+  channel: TextChannel | null | undefined,
+  content: string
+): Promise<void> {
+  if (!channel) return;
+  try {
+    await channel.send(content);
+  } catch (err) {
+    console.warn("[send] No se pudo enviar el mensaje:", err);
+  }
+}
+
+function scheduleDisconnect(guildId: string, shoukaku: Shoukaku): void {
   cancelDisconnect(guildId); // cancela cualquier timer anterior
 
   const timer = setTimeout(async () => {
+    disconnectTimers.delete(guildId);
+
     const queue = queues.get(guildId);
 
-    // Solo desconecta si sigue sin reproducir
-    if (queue && queue.playing) return;
+    // Si sigue reproduciendo activamente (no pausado), no desconectar.
+    if (queue?.playing && !queue.paused) return;
 
     console.log(`[AutoDisconnect] Desconectando guild ${guildId} por inactividad`);
-    await textChannel.send("💤 Sin actividad — desconectando. ¡Hasta pronto!");
+    if (queue) {
+      await safeSend(queue.textChannel, "💤 Sin actividad — desconectando. ¡Hasta pronto!");
+    }
     await cleanupGuild(guildId, shoukaku);
   }, AUTO_DISCONNECT_MS);
 
@@ -91,8 +105,7 @@ function cancelDisconnect(guildId: string): void {
  */
 export function onVoiceChannelEmpty(
   guildId: string,
-  shoukaku: Shoukaku,
-  textChannel: TextChannel
+  shoukaku: Shoukaku
 ): void {
   const queue = queues.get(guildId);
   if (!queue) return;
@@ -100,11 +113,12 @@ export function onVoiceChannelEmpty(
   // Pausa la reproducción si estaba sonando
   if (queue.playing && !queue.paused) {
     queue.player.setPaused(true).catch(() => {});
-    queue.pausedAt = Date.now() - queue.startedAt;
-    queue.paused   = true;
+    queue.pausedAt   = Date.now() - queue.startedAt;
+    queue.paused     = true;
+    queue.autoPaused = true;
   }
 
-  scheduleDisconnect(guildId, shoukaku, textChannel);
+  scheduleDisconnect(guildId, shoukaku);
 }
 
 /**
@@ -114,15 +128,14 @@ export function onVoiceChannelJoined(guildId: string): void {
   cancelDisconnect(guildId);
 
   const queue = queues.get(guildId);
-  if (!queue) return;
+  if (!queue || !queue.autoPaused) return;
 
-  // Reanuda si estaba pausado por el auto-disconnect
-  if (queue.paused) {
-    queue.player.setPaused(false).catch(() => {});
-    queue.startedAt = Date.now() - queue.pausedAt;
-    queue.pausedAt  = 0;
-    queue.paused    = false;
-  }
+  // Reanuda solo si la pausa la hizo el bot por quedarse solo.
+  queue.player.setPaused(false).catch(() => {});
+  queue.startedAt  = Date.now() - queue.pausedAt;
+  queue.pausedAt   = 0;
+  queue.paused     = false;
+  queue.autoPaused = false;
 }
 
 // ─────────────────────────────────────────────
@@ -147,6 +160,11 @@ function buildSearchQuery(meta: SpotifyMeta): string {
   return `ytsearch:${combined}`;
 }
 
+function buildSoundCloudQuery(meta: SpotifyMeta): string {
+  const combined = meta.artist ? `${meta.name} ${meta.artist}` : meta.name;
+  return `scsearch:${combined}`;
+}
+
 export function formatDuration(ms: number): string {
   const totalSec = Math.floor(ms / 1000);
   const h = Math.floor(totalSec / 3600);
@@ -165,6 +183,12 @@ export function buildProgressBar(current: number, total: number, size = 16): str
     (filled > 0 ? "●" : "") +
     "─".repeat(empty)
   );
+}
+
+function trimHistory(queue: GuildQueue): void {
+  if (queue.history.length > MAX_QUEUE_SIZE) {
+    queue.history.splice(0, queue.history.length - MAX_QUEUE_SIZE);
+  }
 }
 
 // ─────────────────────────────────────────────
@@ -215,7 +239,7 @@ async function resolveQuery(
     if (i < 2) await new Promise((r) => setTimeout(r, 500));
   }
 
-  // Fallback
+  // Fallback (por ejemplo SoundCloud cuando YouTube falla)
   if (fallback && fallback !== query) {
     const cachedFallback = cacheGet(fallback);
     if (cachedFallback) return cachedFallback;
@@ -240,8 +264,76 @@ async function resolveItem(shoukaku: Shoukaku, item: QueueItem): Promise<Track |
   return resolveQuery(
     shoukaku,
     buildSearchQuery(item.pending),
-    `ytsearch:${item.pending.name}`
+    buildSoundCloudQuery(item.pending)
   );
+}
+
+// ─────────────────────────────────────────────
+// FALLBACK — SOUNDCLOUD
+// Si una canción muere durante la reproducción,
+// se buscan alternativas en SoundCloud.
+// ─────────────────────────────────────────────
+
+function cleanTitleForSearch(title: string): string {
+  return title
+    .replace(/\[[^\]]*\]/g, " ")
+    .replace(/\((?:[^)]*)\)/g, " ")
+    .replace(/\b(?:official\s+)?(?:music\s+)?video\b/gi, " ")
+    .replace(/\blyric\s+video\b/gi, " ")
+    .replace(/\baudio\b/gi, " ")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+}
+
+// Marca tracks que ya vinieron de una fuente alternativa
+// para no entrar en un bucle infinito de reintentos.
+const fallbackTracks = new WeakSet<object>();
+
+async function resolveAlternatives(
+  shoukaku: Shoukaku,
+  failed: Track,
+  limit = 3
+): Promise<Track[]> {
+  const clean = cleanTitleForSearch(failed.info.title ?? "");
+  if (!clean) return [];
+
+  const node = getNode(shoukaku);
+  const out: Track[] = [];
+
+  const queries = [
+    `scsearch:${clean}`,
+    `scsearch:${clean} ${failed.info.author ?? ""}`.trim(),
+  ];
+
+  const seen = new Set<string>();
+
+  for (const q of queries) {
+    if (out.length >= limit) break;
+
+    let results: Track[] = [];
+    try {
+      const res = await node.rest.resolve(q);
+      if (res?.loadType === "search") results = (res.data as Track[]) ?? [];
+    } catch (err) {
+      console.warn(`[Alternativas] Error con "${q}":`, err);
+    }
+
+    for (const t of results) {
+      if (out.length >= limit) break;
+      if (!t?.encoded) continue;
+
+      // Evitar duplicados y el mismo video que ya falló
+      const key = `${t.info.identifier}|${t.info.length}`;
+      if (seen.has(key)) continue;
+      if (t.info.identifier && t.info.identifier === failed.info.identifier) continue;
+      seen.add(key);
+
+      fallbackTracks.add(t);
+      out.push(t);
+    }
+  }
+
+  return out;
 }
 
 // ─────────────────────────────────────────────
@@ -273,7 +365,11 @@ async function getOrCreatePlayer(
   const stale = shoukaku.players.get(guildId);
 
   if (stale) {
-    if (queues.has(guildId)) return stale;
+    const hasConnection = shoukaku.connections.has(guildId);
+
+    // Player y conexión sanos: reutilizar.
+    if (queues.has(guildId) && hasConnection) return stale;
+
     console.log(`[Player] Limpiando player zombie de guild ${guildId}`);
     try { await shoukaku.leaveVoiceChannel(guildId); } catch {}
     await new Promise((r) => setTimeout(r, 500));
@@ -298,7 +394,17 @@ function initQueue(
   textChannel: TextChannel
 ): GuildQueue {
   const existing = queues.get(guildId);
-  if (existing) return existing;
+
+  if (existing) {
+    // Si el player se recreó (p. ej. se cerró la conexión de voz),
+    // actualizamos la referencia y volvemos a enganchar los listeners.
+    if (existing.player !== player) {
+      existing.player = player;
+      attachPlayerListeners(shoukaku, guildId, player);
+    }
+    existing.textChannel = textChannel;
+    return existing;
+  }
 
   const prefs = getPrefs(guildId);
 
@@ -309,39 +415,166 @@ function initQueue(
     playing:      false,
     shuffle:      prefs.shuffle,
     loop:         prefs.loop,
+    textChannel,
     currentTrack: null,
     startedAt:    0,
     pausedAt:     0,
     paused:       false,
+    autoPaused:   false,
   };
 
   queues.set(guildId, queue);
+  attachPlayerListeners(shoukaku, guildId, player);
 
-  player.on("end", async () => {
+  return queue;
+}
+
+// ─────────────────────────────────────────────
+// ACTIVIDAD DE DISCORD (GIF de la ardilla)
+// ─────────────────────────────────────────────
+// Todo va envuelto en try/catch: un fallo del servidor de la Actividad
+// nunca debe interrumpir la reproducción.
+
+/**
+ * Decide si el track recién empezado activa el GIF especial.
+ * Se llama justo después de un playTrack exitoso.
+ */
+function updateActivityForTrack(guildId: string, track: Track): void {
+  try {
+    const match = matchSpecialSong(track.info);
+
+    if (!match) {
+      notifyStop(guildId);
+      return;
+    }
+
+    // Si coincide por título pero el identifier aún no está fijado en la regla,
+    // lo dejamos en el log para poder copiarlo a specialSongs.ts.
+    const identifier = track.info.identifier?.trim() ?? "";
+    if (match.matchedBy === "title" && !match.rule.identifiers.includes(identifier)) {
+      console.log(
+        "[Activity] Canción especial detectada por título (identifier sin fijar):",
+        JSON.stringify({
+          identifier,
+          sourceName: track.info.sourceName,
+          title: track.info.title,
+          uri: track.info.uri,
+        })
+      );
+    }
+
+    notifySpecialSong(guildId, {
+      gif: match.rule.gif,
+      title: track.info.title,
+    });
+  } catch (err) {
+    console.warn("[Activity] No se pudo actualizar el estado:", err);
+  }
+}
+
+/**
+ * Pide ocultar el GIF solo si no va a sonar otra canción.
+ * Con loop activo y historial, playNext volverá a llenar la cola.
+ */
+function notifyStopIfIdle(guildId: string, queue?: GuildQueue | null): void {
+  try {
+    const q = queue ?? queues.get(guildId);
+    if (q && q.loop && q.history.length > 0) return;
+    if (q && q.tracks.length > 0) return;
+    notifyStop(guildId);
+  } catch (err) {
+    console.warn("[Activity] No se pudo ocultar el GIF:", err);
+  }
+}
+
+function attachPlayerListeners(
+  shoukaku: Shoukaku,
+  guildId: string,
+  player: Player
+): void {
+  player.on("end", async (data) => {
+    // loadFailed se maneja en `exception`; replaced/cleanup no deben avanzar.
+    if (
+      data.reason === "loadFailed" ||
+      data.reason === "replaced" ||
+      data.reason === "cleanup"
+    ) {
+      console.log(`[Player:${guildId}] end ignorado (${data.reason})`);
+      return;
+    }
+
     const q = queues.get(guildId);
     if (!q) return;
+
     q.playing      = false;
     q.currentTrack = null;
     q.paused       = false;
+    q.autoPaused   = false;
+    notifyStopIfIdle(guildId, q);
     cancelDisconnect(guildId);
-    await playNext(shoukaku, guildId, textChannel);
+    await playNext(shoukaku, guildId, q.textChannel);
   });
 
   player.on("exception", async (data) => {
     const q = queues.get(guildId);
     if (!q || !q.playing) return;
 
-    const title = (data as any)?.track?.info?.title ?? "desconocida";
-    console.warn(`[Player:${guildId}] Track no disponible, saltando: ${title}`);
+    const payload = data as any;
+    const failed  = payload?.track as Track | undefined;
+    const title   = failed?.info?.title ?? "desconocida";
+    const detail  = payload?.exception?.message ?? payload?.exception?.cause ?? "sin detalle";
+    console.warn(`[Player:${guildId}] Track no disponible: ${title} (${detail})`);
 
     q.playing      = false;
     q.currentTrack = null;
     q.paused       = false;
+    q.autoPaused   = false;
+    notifyStopIfIdle(guildId, q);
 
-    await playNext(shoukaku, guildId, textChannel);
+    // Si la canción no venía del fallback, buscar alternativas en SoundCloud.
+    if (failed && !fallbackTracks.has(failed)) {
+      const alts = await resolveAlternatives(shoukaku, failed);
+
+      // La cola pudo borrarse mientras resolvíamos las alternativas.
+      if (queues.get(guildId) !== q) return;
+
+      if (alts.length > 0) {
+        console.log(
+          `[Player:${guildId}] ${alts.length} alternativa(s) para "${title}"`
+        );
+        for (const a of alts) {
+          console.log(`   → ${a.info.title} (${a.info.sourceName})`);
+        }
+        // Encolar en orden invertido: playNext usa shift()
+        q.tracks.unshift(...alts.reverse().map((a) => ({ track: a } as QueueItem)));
+        await safeSend(
+          q.textChannel,
+          `🔄 La canción falló — probando alternativa en SoundCloud…`
+        );
+      } else {
+        console.warn(`[Player:${guildId}] Sin alternativas: ${title}`);
+      }
+    }
+
+    await playNext(shoukaku, guildId, q.textChannel);
   });
 
-  return queue;
+  player.on("stuck", async () => {
+    console.warn(`[Player:${guildId}] Track trabado, saltando…`);
+    notifyStopIfIdle(guildId);
+    try { await player.stopTrack(); } catch {}
+  });
+
+  player.on("closed", (data) => {
+    console.warn(`[Player:${guildId}] Conexión de voz cerrada`, data);
+    const q = queues.get(guildId);
+    notifyStop(guildId);
+    if (!q) return;
+    q.playing      = false;
+    q.currentTrack = null;
+    q.paused       = false;
+    q.autoPaused   = false;
+  });
 }
 
 // ─────────────────────────────────────────────
@@ -353,6 +586,7 @@ async function cleanupGuild(
   shoukaku?: Shoukaku
 ): Promise<void> {
   cancelDisconnect(guildId);
+  notifyStop(guildId);
 
   const queue = queues.get(guildId);
   queues.delete(guildId);
@@ -363,6 +597,7 @@ async function cleanupGuild(
     queue.history      = [];
     queue.currentTrack = null;
     queue.paused       = false;
+    queue.autoPaused   = false;
   }
 
   if (shoukaku) {
@@ -374,6 +609,7 @@ async function cleanupGuild(
 
 // ─────────────────────────────────────────────
 // PLAY SONG — ENTRY POINT
+// Devuelve el mensaje que se mostrará como respuesta al comando.
 // ─────────────────────────────────────────────
 
 export async function playSong(
@@ -382,57 +618,55 @@ export async function playSong(
   voiceChannel: VoiceBasedChannel,
   textChannel: TextChannel,
   query: string
-): Promise<void> {
+): Promise<string> {
   try {
-    cancelDisconnect(guildId); // alguien usó /play → cancelar cualquier timer de inactividad
+    cancelDisconnect(guildId); // alguien usó /play → cancelar timer de inactividad
+
+    // No mover al bot de canal si ya está reproduciendo en otro.
+    const existingConnection = shoukaku.connections.get(guildId);
+    if (existingConnection?.channelId && existingConnection.channelId !== voiceChannel.id) {
+      return `❌ Ya estoy reproduciendo en <#${existingConnection.channelId}>. Únete a ese canal o usa \`/stop\`.`;
+    }
 
     const player = await getOrCreatePlayer(shoukaku, guildId, voiceChannel);
     const queue  = initQueue(shoukaku, guildId, player, textChannel);
+    queue.textChannel = textChannel;
 
     // ─── SPOTIFY ────────────────────────────────────────────────────────
     if (query.includes("spotify.com")) {
-      await textChannel.send("🎧 Conectando con Spotify...");
+      await safeSend(textChannel, "🎧 Conectando con Spotify...");
 
       let info: Awaited<ReturnType<typeof resolveSpotifyUrl>>;
       try {
         info = await resolveSpotifyUrl(query);
       } catch (err) {
         console.error("[Spotify] Error:", err);
-        await textChannel.send("❌ No se pudo leer el enlace de Spotify.");
-        return;
+        return "❌ No se pudo leer el enlace de Spotify.";
       }
 
       const { name: resourceName, total, tracks: allMetas } = info;
 
       if (allMetas.length === 0) {
-        await textChannel.send("❌ No se encontraron canciones.");
-        return;
+        return "❌ No se encontraron canciones.";
       }
 
       const limited    = allMetas.slice(0, MAX_QUEUE_SIZE);
       const isPlaylist = limited.length > 1;
       const wasLimited = allMetas.length > MAX_QUEUE_SIZE;
+      const limitNote  = wasLimited ? ` (máx. ${MAX_QUEUE_SIZE} de ${total})` : "";
 
       if (queue.shuffle && isPlaylist) {
         const idx        = randomIndex(limited.length);
         const chosenMeta = limited[idx];
 
-        await textChannel.send(
-          `🔀 Shuffle ON — **${resourceName}**\n` +
-          `📋 ${limited.length} canciones` +
-          (wasLimited ? ` (máx. ${MAX_QUEUE_SIZE} de ${total})` : "") +
-          `\n🎲 Eligió: **${chosenMeta.name}**...`
-        );
-
         const firstTrack = await resolveQuery(
           shoukaku,
           buildSearchQuery(chosenMeta),
-          `ytsearch:${chosenMeta.name}`
+          buildSoundCloudQuery(chosenMeta)
         );
 
         if (!firstTrack) {
-          await textChannel.send("❌ No encontrado en YouTube.");
-          return;
+          return "❌ No se encontró la primera canción.";
         }
 
         const restItems: QueueItem[] = shuffleArray(
@@ -442,31 +676,27 @@ export async function playSong(
         const firstItem: QueueItem = { track: firstTrack };
         queue.tracks.push(firstItem, ...restItems);
         queue.history.push(firstItem, ...restItems);
+        trimHistory(queue);
 
-        await textChannel.send(`✅ **${chosenMeta.name}** + ${restItems.length} más en cola.`);
-        if (!queue.playing) await playNext(shoukaku, guildId, textChannel);
-        return;
+        if (!queue.playing) await playNext(shoukaku, guildId, queue.textChannel);
+
+        return (
+          `🔀 Shuffle ON — **${resourceName}**\n` +
+          `📋 ${limited.length} canciones${limitNote}\n` +
+          `✅ **${chosenMeta.name}** + ${restItems.length} más en cola.`
+        );
       }
 
       const firstMeta = limited[0];
 
-      await textChannel.send(
-        isPlaylist
-          ? `📋 **${resourceName}** — ${limited.length} canciones` +
-            (wasLimited ? ` (máx. ${MAX_QUEUE_SIZE} de ${total})` : "") +
-            `\n▶️ Arrancando: **${firstMeta.name}**...`
-          : `🔎 Buscando: **${firstMeta.name}**...`
-      );
-
       const firstTrack = await resolveQuery(
         shoukaku,
         buildSearchQuery(firstMeta),
-        `ytsearch:${firstMeta.name}`
+        buildSoundCloudQuery(firstMeta)
       );
 
       if (!firstTrack) {
-        await textChannel.send("❌ No se encontró la primera canción en YouTube.");
-        return;
+        return "❌ No se encontró la primera canción.";
       }
 
       const firstItem: QueueItem = { track: firstTrack };
@@ -479,34 +709,41 @@ export async function playSong(
           .map((m) => ({ pending: m } as QueueItem));
         queue.tracks.push(...restItems);
         queue.history.push(...restItems);
-        await textChannel.send(
-          `✅ **${firstMeta.name}** reproduciéndose + ${restItems.length} más en cola.`
-        );
       }
 
-      if (!queue.playing) await playNext(shoukaku, guildId, textChannel);
-      return;
+      trimHistory(queue);
+      if (!queue.playing) await playNext(shoukaku, guildId, queue.textChannel);
+
+      return isPlaylist
+        ? `📋 **${resourceName}** — ${limited.length} canciones${limitNote}\n▶️ Arrancando: **${firstMeta.name}**...`
+        : `🎵 **${firstMeta.name}** — añadido a la cola.`;
     }
 
     // ─── YOUTUBE / BÚSQUEDA NORMAL ──────────────────────────────────────
-    const identifier = /^https?:\/\//.test(query) ? query : `ytsearch:${query}`;
-    const resolved   = await resolveQuery(shoukaku, identifier);
+    const isUrl      = /^https?:\/\//.test(query);
+    const identifier = isUrl ? query : `ytsearch:${query}`;
+    const fallback   = isUrl ? undefined : `scsearch:${query}`;
+
+    const resolved = await resolveQuery(shoukaku, identifier, fallback);
 
     if (!resolved) {
-      await textChannel.send("❌ No se encontró ningún resultado.");
-      return;
+      return "❌ No se encontró ningún resultado.";
     }
 
     const item: QueueItem = { track: resolved };
     queue.tracks.push(item);
     queue.history.push(item);
+    trimHistory(queue);
 
-    await textChannel.send(`➕ Añadido: **${resolved.info.title}**`);
-    if (!queue.playing) await playNext(shoukaku, guildId, textChannel);
+    if (!queue.playing) await playNext(shoukaku, guildId, queue.textChannel);
+
+    return queue.currentTrack === resolved
+      ? `▶️ Reproduciendo: **${resolved.info.title}**`
+      : `➕ Añadido: **${resolved.info.title}**`;
 
   } catch (err) {
     console.error("[playSong] Error inesperado:", err);
-    await textChannel.send("❌ Error inesperado reproduciendo música.");
+    return "❌ Error inesperado reproduciendo música.";
   }
 }
 
@@ -514,7 +751,11 @@ export async function playSong(
 // PLAY NEXT
 // ─────────────────────────────────────────────
 
-export async function playNext(
+// Evita que `end` y `exception` disparen dos reproducciones a la vez.
+const advancing      = new Set<string>();
+const advancePending = new Set<string>();
+
+async function playNextInternal(
   shoukaku: Shoukaku,
   guildId: string,
   textChannel: TextChannel
@@ -522,72 +763,105 @@ export async function playNext(
   const queue = queues.get(guildId);
   if (!queue) return;
 
-  if (queue.tracks.length === 0 && queue.loop && queue.history.length > 0) {
-    queue.tracks = queue.shuffle
-      ? shuffleArray([...queue.history])
-      : [...queue.history];
+  while (true) {
+    if (queue.tracks.length === 0 && queue.loop && queue.history.length > 0) {
+      queue.tracks = queue.shuffle
+        ? shuffleArray([...queue.history])
+        : [...queue.history];
+    }
+
+    if (queue.shuffle && queue.tracks.length > 1) {
+      const idx = randomIndex(queue.tracks.length);
+      const [chosen] = queue.tracks.splice(idx, 1);
+      queue.tracks.unshift(chosen);
+    }
+
+    const next = queue.tracks.shift();
+
+    if (!next) {
+      advancePending.delete(guildId);
+      notifyStop(guildId);
+      await safeSend(queue.textChannel ?? textChannel, "📭 Cola vacía. ¡Hasta la próxima!");
+      // Programa desconexión en vez de desconectar inmediatamente
+      // por si el usuario quiere añadir más canciones rápidamente
+      scheduleDisconnect(guildId, shoukaku);
+      return;
+    }
+
+    let track: Track | null = null;
+
+    if (next.track) {
+      track = next.track;
+    } else if (next.pending) {
+      const label = next.pending.artist
+        ? `${next.pending.name} - ${next.pending.artist}`
+        : next.pending.name;
+      console.log(`[Lazy] Resolviendo: ${label}`);
+      track = await resolveItem(shoukaku, next);
+
+      if (!track) {
+        console.warn(`[Lazy] No encontrado, saltando: ${label}`);
+        queue.playing = false;
+        continue;
+      }
+    }
+
+    if (!track) {
+      queue.playing = false;
+      continue;
+    }
+
+    queue.playing      = true;
+    queue.currentTrack = track;
+    queue.startedAt    = Date.now();
+    queue.pausedAt     = 0;
+    queue.paused       = false;
+    queue.autoPaused   = false;
+
+    try {
+      await queue.player.playTrack({ track: { encoded: track.encoded } });
+
+      // Actividad: mostrar el GIF si es la canción especial (o volver a espera).
+      updateActivityForTrack(guildId, track);
+
+      const dur       = track.info.length ? formatDuration(track.info.length) : "?";
+      const remaining = queue.tracks.length;
+
+      await safeSend(
+        queue.textChannel ?? textChannel,
+        `🎵 **${track.info.title}** \`[${dur}]\`` +
+        (remaining > 0 ? ` — 📋 ${remaining} en cola` : "")
+      );
+      return;
+    } catch (err) {
+      console.error("[playNext] Error:", err);
+      queue.playing      = false;
+      queue.currentTrack = null;
+      continue;
+    }
   }
+}
 
-  if (queue.shuffle && queue.tracks.length > 1) {
-    const idx = randomIndex(queue.tracks.length);
-    const [chosen] = queue.tracks.splice(idx, 1);
-    queue.tracks.unshift(chosen);
-  }
-
-  const next = queue.tracks.shift();
-
-  if (!next) {
-    await textChannel.send("📭 Cola vacía. ¡Hasta la próxima!");
-    // Programa desconexión en vez de desconectar inmediatamente
-    // por si el usuario quiere añadir más canciones rápidamente
-    scheduleDisconnect(guildId, shoukaku, textChannel);
+export async function playNext(
+  shoukaku: Shoukaku,
+  guildId: string,
+  textChannel: TextChannel
+): Promise<void> {
+  if (advancing.has(guildId)) {
+    advancePending.add(guildId);
     return;
   }
 
-  let track: Track | null = null;
-
-  if (next.track) {
-    track = next.track;
-  } else if (next.pending) {
-    const label = next.pending.artist
-      ? `${next.pending.name} - ${next.pending.artist}`
-      : next.pending.name;
-    console.log(`[Lazy] Resolviendo: ${label}`);
-    track = await resolveItem(shoukaku, next);
-
-    if (!track) {
-      console.warn(`[Lazy] No encontrado, saltando: ${label}`);
-      queue.playing = false;
-      return playNext(shoukaku, guildId, textChannel);
-    }
-  }
-
-  if (!track) {
-    queue.playing = false;
-    return playNext(shoukaku, guildId, textChannel);
-  }
-
-  queue.playing      = true;
-  queue.currentTrack = track;
-  queue.startedAt    = Date.now();
-  queue.pausedAt     = 0;
-  queue.paused       = false;
-
+  advancing.add(guildId);
   try {
-    await queue.player.playTrack({ track: { encoded: track.encoded } });
-
-    const dur       = track.info.length ? formatDuration(track.info.length) : "?";
-    const remaining = queue.tracks.length;
-
-    await textChannel.send(
-      `🎵 **${track.info.title}** \`[${dur}]\`` +
-      (remaining > 0 ? ` — 📋 ${remaining} en cola` : "")
-    );
+    do {
+      advancePending.delete(guildId);
+      await playNextInternal(shoukaku, guildId, textChannel);
+    } while (advancePending.has(guildId));
   } catch (err) {
-    console.error("[playNext] Error:", err);
-    queue.playing      = false;
-    queue.currentTrack = null;
-    await playNext(shoukaku, guildId, textChannel);
+    console.error(`[playNext:${guildId}] Error no controlado:`, err);
+  } finally {
+    advancing.delete(guildId);
   }
 }
 
@@ -595,17 +869,11 @@ export async function playNext(
 // SKIP / STOP / PAUSE / RESUME / SEEK
 // ─────────────────────────────────────────────
 
-export async function skipSong(
-  shoukaku: Shoukaku,
-  guildId: string,
-  textChannel: TextChannel
-): Promise<void> {
+export async function skipSong(guildId: string): Promise<"skipped" | "not_playing"> {
   const queue = queues.get(guildId);
-  if (!queue || !queue.playing) {
-    await textChannel.send("❌ No hay nada reproduciéndose.");
-    return;
-  }
+  if (!queue || !queue.playing) return "not_playing";
   await queue.player.stopTrack();
+  return "skipped";
 }
 
 export async function stopSong(
@@ -619,8 +887,9 @@ export async function pauseSong(guildId: string): Promise<"paused" | "not_playin
   const queue = queues.get(guildId);
   if (!queue || !queue.playing || queue.paused) return "not_playing";
   await queue.player.setPaused(true);
-  queue.pausedAt = Date.now() - queue.startedAt;
-  queue.paused   = true;
+  queue.pausedAt   = Date.now() - queue.startedAt;
+  queue.paused     = true;
+  queue.autoPaused = false;
   return "paused";
 }
 
@@ -628,9 +897,10 @@ export async function resumeSong(guildId: string): Promise<"resumed" | "not_paus
   const queue = queues.get(guildId);
   if (!queue || !queue.paused) return "not_paused";
   await queue.player.setPaused(false);
-  queue.startedAt = Date.now() - queue.pausedAt;
-  queue.pausedAt  = 0;
-  queue.paused    = false;
+  queue.startedAt  = Date.now() - queue.pausedAt;
+  queue.pausedAt   = 0;
+  queue.paused     = false;
+  queue.autoPaused = false;
   return "resumed";
 }
 

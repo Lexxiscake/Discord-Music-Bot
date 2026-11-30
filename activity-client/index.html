@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Aiko · Anime</title>
+    <style>
+      html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #000; color: #fff; }
+      #app { position: fixed; inset: 0; background: #000; }
+      body, #app { font-family: "gg sans", "Segoe UI", system-ui, sans-serif; }
+    </style>
+  </head>
+  <body style="background:#000;color:#fff;margin:0">
+    <div id="app">
+      <!-- ── Vídeo a pantalla completa ── -->
+      <section id="player">
+        <video id="video" playsinline preload="metadata"></video>
+        <iframe
+          id="yt-player"
+          class="yt-player"
+          title="YouTube"
+          allow="autoplay; encrypted-media; picture-in-picture; fullscreen"
+          allowfullscreen
+          referrerpolicy="strict-origin-when-cross-origin"
+        ></iframe>
+
+        <div class="player-top">
+          <button id="btn-library" class="pill" type="button">☰ Anime</button>
+          <div id="player-title" class="player-title"></div>
+          <button id="btn-open-youtube" class="pill hidden" type="button" title="Abrir en YouTube fuera de Discord">Abrir en YouTube</button>
+          <button id="btn-close-video" class="pill danger" type="button">✕</button>
+        </div>
+
+        <div id="autoplay-overlay" class="autoplay hidden">
+          <button id="btn-start" class="big-play" type="button">▶ Reproducir</button>
+          <p>Discord bloqueó el inicio automático.</p>
+        </div>
+
+        <div id="preparing-overlay" class="autoplay hidden">
+          <div class="prep-card">
+            <p class="prep-title">Preparando vídeo de YouTube…</p>
+            <div class="prep-bar"><div id="preparing-fill" class="prep-fill"></div></div>
+            <p id="preparing-text" class="prep-text">Descargando vídeo… 0 %</p>
+          </div>
+        </div>
+
+        <div class="player-bottom">
+          <button id="btn-playpause" class="icon" type="button" aria-label="Reproducir">▶</button>
+          <span id="time-current" class="time">0:00</span>
+          <input id="seek" class="seek" type="range" min="0" max="0" step="0.1" value="0" />
+          <span id="time-duration" class="time">0:00</span>
+          <button id="btn-mute" class="icon" type="button" aria-label="Silenciar">🔊</button>
+          <input
+            id="volume"
+            class="volume"
+            type="range"
+            min="0"
+            max="100"
+            step="1"
+            value="100"
+            aria-label="Volumen"
+            title="Volumen (0–100)"
+          />
+          <button id="btn-fullscreen" class="icon" type="button" aria-label="Pantalla completa">⛶</button>
+        </div>
+      </section>
+
+      <!-- ── Inicio / biblioteca ── -->
+      <section id="home">
+        <header class="home-header">
+          <div>
+            <h1>Aiko</h1>
+            <p id="status" class="status">Conectando…</p>
+          </div>
+          <button id="btn-refresh" class="ghost" type="button" title="Recargar biblioteca">⟳</button>
+        </header>
+
+        <div id="tabs" class="tabs" role="tablist" aria-label="Sección">
+          <button id="tab-anime" class="tab active" type="button" role="tab" aria-selected="true" aria-controls="anime-pane">Anime</button>
+          <button id="tab-video" class="tab" type="button" role="tab" aria-selected="false" aria-controls="video-pane">Vídeo</button>
+        </div>
+
+        <div id="anime-pane" class="anime-pane" role="tabpanel">
+          <div class="library-head">
+            <h2>Anime</h2>
+            <span id="library-count" class="count"></span>
+          </div>
+
+          <div id="library" class="library"></div>
+        </div>
+
+        <div id="video-pane" class="video-pane hidden" role="tabpanel">
+          <div id="video-source" class="seg" role="group" aria-label="Tipo de vídeo">
+            <button id="src-youtube" class="seg-btn active" type="button" aria-pressed="true">YouTube</button>
+            <button id="src-direct" class="seg-btn" type="button" aria-pressed="false">Vídeo directo</button>
+          </div>
+
+          <div id="video-mode" class="seg" role="group" aria-label="Modo de reproducción de YouTube">
+            <button id="mode-stream" class="seg-btn active" type="button" aria-pressed="true">Rápido (sin descarga)</button>
+            <button id="mode-download" class="seg-btn" type="button" aria-pressed="false">Calidad (se guarda)</button>
+            <button id="mode-iframe" class="seg-btn" type="button" aria-pressed="false">Iframe (YouTube)</button>
+          </div>
+
+          <label class="video-label" id="video-url-label" for="video-url">URL de YouTube</label>
+          <input
+            id="video-url"
+            class="video-url"
+            type="url"
+            inputmode="url"
+            autocomplete="off"
+            placeholder="https://www.youtube.com/watch?v=..."
+          />
+
+          <button id="btn-open-video" class="primary" type="button">Reproducir</button>
+
+          <p id="video-hint" class="video-hint">
+            YouTube se reproduce dentro de la Actividad. Rápido no descarga nada;
+            Calidad se descarga en el servidor y se guarda. Vídeos privados, con
+            edad o con DRM no se pueden reproducir.
+          </p>
+          <p id="video-error" class="video-error" role="alert"></p>
+        </div>
+
+        <p class="hint">Esperando la canción especial…</p>
+      </section>
+
+      <!-- ── Cajón de biblioteca sobre el vídeo ── -->
+      <aside id="drawer" class="drawer hidden">
+        <div class="drawer-head">
+          <h2>Anime</h2>
+          <button id="btn-close-drawer" class="ghost" type="button">✕</button>
+        </div>
+        <div id="drawer-library" class="library"></div>
+      </aside>
+
+      <!-- ── GIF a pantalla completa (sin vídeo) ── -->
+      <img id="gif" alt="Ardilla volando" />
+      <div id="gif-hint" class="gif-hint">Toca para volver</div>
+
+      <!-- ── GIF como aviso pequeño (con vídeo) ── -->
+      <div id="gif-toast" class="gif-toast hidden">
+        <img id="gif-toast-img" alt="Ardilla volando" />
+        <div class="gif-toast-actions">
+          <button id="gif-toast-full" class="pill" type="button">Pantalla completa</button>
+          <button id="gif-toast-close" class="pill" type="button">✕</button>
+        </div>
+      </div>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

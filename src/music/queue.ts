@@ -1,4 +1,5 @@
 import { Player, Track } from "shoukaku";
+import { TextChannel } from "discord.js";
 
 export interface SpotifyMeta {
   name: string;
@@ -18,6 +19,9 @@ export interface GuildQueue {
   shuffle: boolean;
   loop: boolean;
 
+  /** Canal de texto donde se invocó /play por última vez. */
+  textChannel: TextChannel;
+
   // ── Estado de la canción actual ──────────────
   /** Track que está sonando ahora mismo */
   currentTrack: Track | null;
@@ -27,6 +31,8 @@ export interface GuildQueue {
   pausedAt: number;
   /** true si el player está pausado */
   paused: boolean;
+  /** true si la pausa la hizo el bot al quedarse solo el canal */
+  autoPaused: boolean;
 }
 
 export const queues = new Map<string, GuildQueue>();

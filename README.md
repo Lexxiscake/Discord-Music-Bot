@@ -40,6 +40,7 @@
 - [21) Versión ultra técnica para developers](#21-versión-ultra-técnica-para-developers)
 - [22) GitHub About + Topics sugeridos](#22-github-about--topics-sugeridos)
 - [23) Estructura ideal de documentación adicional (/docs)](#23-estructura-ideal-de-documentación-adicional-docs)
+- [24) Troubleshooting (Lavalink + yt-dlp)](#24-troubleshooting-lavalink--yt-dlp)
 
 ---
 
@@ -95,7 +96,7 @@ Comunidades de Discord (gaming, estudio, coworking, stream teams) que requieren 
 - Arquitectura event-driven (Discord events + Lavalink player events).
 - Caché temporal de resoluciones de tracks (TTL 30 min).
 - Lazy resolution de pistas pendientes de Spotify para acelerar el enqueue inicial.
-- Fallback de Spotify Web API a scraping (`spotify-url-info`) cuando hay 403 por restricciones de Development Mode.
+- Fallback de Spotify Web API a scraping (`spotify-url-info`) cuando la API responde 401/403/404 (política de playlists desde febrero 2026).
 - Gestión de estado por servidor (guild) en memoria.
 
 ---
@@ -108,7 +109,8 @@ Comunidades de Discord (gaming, estudio, coworking, stream teams) que requieren 
 | Runtime | Node.js (CommonJS) |
 | Bot Framework | discord.js v14 |
 | Audio Orchestration | Shoukaku v4 |
-| Voice Backend | Lavalink |
+| Voice Backend | Lavalink 4.2.2 |
+| Fuentes de audio | yt-dlp (YouTube) + Soundy (SoundCloud) + LavaSrc |
 | Integración Spotify | spotify-web-api-node + spotify-url-info |
 | Config | dotenv |
 | Tooling | ts-node, TypeScript compiler |
@@ -142,7 +144,9 @@ flowchart LR
   U[Discord User] -->|Slash Commands| D[Discord Gateway]
   D --> B[Bot Node.js TypeScript]
   B --> S[Shoukaku Client]
-  S --> L[Lavalink Node]
+  S --> L[Lavalink 4.2.2]
+  L --> Y[yt-dlp]
+  L --> SC[Soundy / SoundCloud]
   B --> SP[Spotify Web API]
   B --> SF[spotify-url-info fallback]
   B --> Q[(In-memory Queue per Guild)]
@@ -213,10 +217,11 @@ src/
 
 ### Requisitos previos
 
-- Node.js 22+ recomendado.
-- Java 17+ para ejecutar Lavalink.
-- Un bot de Discord con intents habilitados.
-- Credenciales Spotify (opcional pero recomendado para URLs Spotify).
+- Node.js 22+ recomendado (probado con Node 24).
+- Java 17+ para ejecutar Lavalink (probado con Java 25).
+- `ffmpeg` disponible en el `PATH`.
+- Un bot de Discord con los intents `Guilds` y `GuildVoiceStates` habilitados.
+- Credenciales Spotify **opcionales**: sin ellas el bot resuelve enlaces de Spotify por scraping.
 
 ### Clonado e instalación
 
@@ -228,25 +233,73 @@ npm install
 
 ### Variables de entorno
 
-Crea `.env` en la raíz (ver tabla completa abajo).
+```bash
+cp .env.example .env
+# edita .env con tu token, CLIENT_ID, GUILD_ID y datos de Lavalink
+```
 
 ### Registrar comandos slash
 
 ```bash
-npx ts-node src/deploy-commands.ts
+npm run deploy
 ```
 
 ### Ejecutar Lavalink (local)
 
+Lavalink vive fuera del repo. En este equipo está en `C:\Users\lukal\lavalink-server`:
+
 ```bash
+cd C:\Users\lukal\lavalink-server
 java -jar Lavalink.jar
 ```
 
-### Ejecutar bot en local
+Configuración activa (`application.yml`):
+
+- **Lavalink 4.2.2** (Lavaplayer 2.2.6).
+- **youtube-source deshabilitado**: en esta red todos sus clientes devuelven `Sign in to confirm you're not a bot` / 403.
+- **YouTube vía yt-dlp**: LavaSrc 4.8.3 con el binario `yt-dlp.exe` (ruta en `plugins.lavasrc.ytdlp.path`).
+- **SoundCloud vía Soundy 1.1.1**: el cliente nativo de Lavaplayer ya no soporta el HLS fMP4 actual.
+- **Spotify/Deezer en Lavalink deshabilitados**: Spotify se resuelve en el bot y se busca el audio en YouTube/SoundCloud.
+
+Archivos necesarios en `lavalink-server/`:
+
+```text
+Lavalink.jar
+yt-dlp.exe                      # resolver de YouTube
+plugins/
+├── lavasrc-plugin-4.8.3.jar
+├── soundy-plugin-1.1.1.jar
+└── youtube-plugin-1.18.2.jar   # instalado pero deshabilitado
+```
+
+Mantén `yt-dlp.exe` actualizado: YouTube cambia con frecuencia.
 
 ```bash
-npx ts-node src/index.ts
+yt-dlp.exe -U
 ```
+
+### Ejecutar el bot en local
+
+```bash
+npm run dev        # ts-node, sin compilar
+# o
+npm run build && npm start
+```
+
+### Autorizar Spotify (para playlists propias >100)
+
+1. En [Spotify Developer Dashboard](https://developer.spotify.com/dashboard) abre tu app.
+2. Añade el Redirect URI: `http://127.0.0.1:8888/callback`.
+3. Ejecuta:
+
+```bash
+npm run spotify-auth
+```
+
+4. Abre la URL que imprime la consola, inicia sesión y autoriza.
+5. El script guarda `SPOTIFY_REFRESH_TOKEN` en `.env`. Reinicia el bot.
+
+Con OAuth el bot puede leer **playlists que tú posees o en las que colaboras**, sin límite de 100. Las playlists públicas de terceros siguen limitadas a 100 por la política de Spotify (o requieren acceso de partner comercial).
 
 ### Migraciones / Seeds
 
@@ -264,12 +317,16 @@ No incluido actualmente en el repositorio (ver roadmap para Dockerización recom
 |---|---|---:|---|
 | `DISCORD_TOKEN` | Token del bot de Discord | ✅ | `MTAx...` |
 | `CLIENT_ID` | Application ID del bot para registrar comandos | ✅ | `123456789012345678` |
-| `GUILD_ID` | Guild destino para comandos slash (modo guild) | ✅ | `987654321098765432` |
-| `LAVALINK_HOST` | Host del nodo Lavalink | ✅ | `localhost` |
-| `LAVALINK_PORT` | Puerto de Lavalink | ✅ | `2333` |
-| `LAVALINK_PASSWORD` | Password de Lavalink | ✅ | `youshallnotpass` |
-| `SPOTIFY_CLIENT_ID` | Client ID de Spotify API | ⚠️ (recomendado) | `abc123` |
-| `SPOTIFY_CLIENT_SECRET` | Client Secret de Spotify API | ⚠️ (recomendado) | `def456` |
+| `GUILD_ID` | Guild destino para registrar comandos al instante (si falta, se registran globales) | ⚠️ (recomendado) | `987654321098765432` |
+| `LAVALINK_HOST` | Host del nodo Lavalink | ⚠️ (default `localhost`) | `localhost` |
+| `LAVALINK_PORT` | Puerto de Lavalink | ⚠️ (default `2333`) | `2333` |
+| `LAVALINK_PASSWORD` | Password de Lavalink | ⚠️ (default `youshallnotpass`) | `youshallnotpass` |
+| `SPOTIFY_CLIENT_ID` | Client ID de Spotify API | ⚠️ (opcional) | `abc123` |
+| `SPOTIFY_CLIENT_SECRET` | Client Secret de Spotify API | ⚠️ (opcional) | `def456` |
+| `SPOTIFY_REFRESH_TOKEN` | Token de usuario generado por `npm run spotify-auth` (necesario para playlists propias >100) | ⚠️ (opcional) | `AQ...` |
+| `SPOTIFY_REDIRECT_URI` | Redirect URI de la app de Spotify | ⚠️ (default `http://127.0.0.1:8888/callback`) | `http://127.0.0.1:8888/callback` |
+
+> **Spotify desde febrero 2026:** la Web API ya no entrega los items de playlists públicas de otros usuarios a apps en Development Mode. Solo se pueden leer playlists propias o colaborativas mediante OAuth de usuario (`npm run spotify-auth`). Sin OAuth, el bot cae a scraping y obtiene como máximo 100 pistas. Los tracks y álbumes públicos siguen funcionando con `client_credentials`.
 
 ---
 
@@ -397,7 +454,7 @@ Optimizaciones presentes:
 
 - caché TTL de resoluciones Lavalink (reduce roundtrips).
 - lazy resolution para playlists de Spotify (menos latencia inicial).
-- límite de cola de 100 para controlar memoria y tiempos.
+- límite de cola de 500 para controlar memoria y tiempos.
 
 Mejoras futuras:
 
@@ -520,13 +577,14 @@ ISC License.
 - Estrategia de resolución:
   - cache lookup
   - up to 3 retries primary query
-  - fallback query
+  - fallback query (SoundCloud)
+- Fuentes: YouTube vía yt-dlp (LavaSrc) y SoundCloud vía Soundy; youtube-source deshabilitado por bloqueo de red.
 - Eventos críticos:
   - `voiceStateUpdate` -> auto pause/disconnect scheduling
-  - `player.end` -> `playNext`
-  - `player.exception` -> skip resiliente
+  - `player.end` -> `playNext` (ignora `loadFailed`, `replaced`, `cleanup`)
+  - `player.exception` -> alternativas en SoundCloud y skip resiliente
 - Control temporal de playback calculado localmente (`startedAt`, `pausedAt`) para `nowplaying` y `seek`.
-- Fallback Spotify 403 -> scraper para sortear limitaciones de Development Mode.
+- Fallback Spotify: Web API (si hay credenciales) -> scraping ante 401/403/404; sin credenciales va directo a scraping. Con `SPOTIFY_REFRESH_TOKEN` lee playlists propias/colaborativas completas.
 
 ---
 
@@ -577,8 +635,38 @@ docs/
 ```
 
 ---
-cd C:\lavalink-server
-java -jar Lavalink.jar
 
-cd C:\Users\lukal\discord-music-bot
-node .\node_modules\ts-node\dist\bin.js src\index.ts
+## 24) Troubleshooting (Lavalink + yt-dlp)
+
+### Verificar que Lavalink responde
+
+```powershell
+$h = @{ Authorization = "youshallnotpass" }
+Invoke-RestMethod -Uri "http://localhost:2333/version" -Headers $h
+Invoke-RestMethod -Uri "http://localhost:2333/v4/loadtracks?identifier=ytsearch:daft%20punk%20one%20more%20time" -Headers $h
+Invoke-RestMethod -Uri "http://localhost:2333/v4/loadtracks?identifier=scsearch:daft%20punk%20one%20more%20time" -Headers $h
+```
+
+Debe devolver `4.2.2` y `loadType: "search"` con resultados `source=youtube` / `source=soundcloud`.
+
+### Errores frecuentes
+
+| Síntoma | Causa | Solución |
+|---|---|---|
+| `Sign in to confirm you're not a bot` o `403` en YouTube | youtube-source bloqueado por la red | Mantener `plugins.youtube.enabled: false` y usar yt-dlp (LavaSrc) |
+| `This video requires login` | Cliente YouTube sin OAuth válido | No aplica con yt-dlp; si se reactiva youtube-source, renovar `refreshToken` |
+| `Did not detect any supported formats` en `scsearch:` | Cliente SoundCloud nativo roto | Tener `soundy-plugin-1.1.1.jar` y `soundcloud: false` en `sources` |
+| `loadType: "empty"` en Spotify/Deezer | LavaSrc sin credenciales | Resolver Spotify en el bot (scraping/OAuth); Deezer requiere `arl` + `masterDecryptionKey` |
+| `401 Valid user authentication required` o `403 Forbidden` al leer una playlist | Política de Spotify (feb 2026): solo playlists propias/colaborativas con OAuth | Ejecutar `npm run spotify-auth` y usar una playlist propia; si es de terceros, solo scraping (máx. 100) |
+| `401 Unauthorized` al llamar a Lavalink | Password distinto | Igualar `LAVALINK_PASSWORD` y `lavalink.server.password` |
+| `Failed to connect to voice server` | UDP/DNS bloqueado o Lavalink caído | Revisar firewall, logs de Lavalink y conexión del nodo |
+| El bot entra al canal pero no suena | Track resuelto pero sin audio | Revisar logs de Lavalink; actualizar `yt-dlp.exe` |
+| YouTube dejó de funcionar de repente | yt-dlp desactualizado | `C:\Users\lukal\lavalink-server\yt-dlp.exe -U` y reiniciar Lavalink |
+
+### Notas operativas
+
+- Soundy **no soporta seek**; `/seek` puede fallar en tracks de SoundCloud.
+- El caché de resoluciones dura 30 minutos; reiniciar el bot lo limpia.
+- Si cambias de red o de IP, reinicia Lavalink para refrescar sesiones de YouTube.
+- Los logs de Lavalink están en `C:\Users\lukal\lavalink-server\lavalink.log`.
+
