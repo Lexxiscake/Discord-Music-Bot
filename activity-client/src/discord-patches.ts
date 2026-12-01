@@ -105,15 +105,37 @@ function installCspAndFetchLogging(): void {
     (event) => {
       const target = event.target;
       if (target && target instanceof HTMLElement) {
-        console.error("[CSP/resource] fallo de carga", {
-          tag: target.tagName,
-          src:
-            (target as HTMLScriptElement).src ||
-            (target as HTMLIFrameElement).src ||
-            (target as HTMLImageElement).src ||
-            (target as HTMLLinkElement).href ||
-            null,
-        });
+        const isMedia =
+          target.tagName === "VIDEO" || target.tagName === "AUDIO";
+        const mediaError =
+          isMedia && target instanceof HTMLMediaElement ? target.error : null;
+        const src =
+          (target as HTMLScriptElement).src ||
+          (target as HTMLIFrameElement).src ||
+          (target as HTMLImageElement).src ||
+          (target as HTMLLinkElement).href ||
+          (target as HTMLMediaElement).currentSrc ||
+          null;
+
+        if (isMedia && mediaError) {
+          // Falso positivo CSP: el evento `error` de media + `videoEl.error`
+          // puede ser decoder (MEDIA_ERR_SRC_NOT_SUPPORTED/DECODER_ERROR...).
+          console.error("[media] error de decoder/red, no CSP", {
+            tag: target.tagName,
+            src,
+            code: mediaError.code,
+            message: mediaError.message,
+            readyState:
+              target instanceof HTMLMediaElement ? target.readyState : undefined,
+            networkState:
+              target instanceof HTMLMediaElement ? target.networkState : undefined,
+          });
+        } else {
+          console.error("[CSP/resource] fallo de carga", {
+            tag: target.tagName,
+            src,
+          });
+        }
       } else {
         console.error("[resource] error", event.message, event.filename, event.lineno, event.colno);
       }

@@ -45,6 +45,11 @@ interface VideoStatePayload {
   externalUrl?: string | null;
   stream?: boolean;
   seekSeq?: number;
+  /** Códec que el servidor dice haber enviado. */
+  codec?: string | null;
+  requestedCodec?: string | null;
+  /** YouTube streaming: MP4 en RAM ya listo para clientes que entran después. */
+  memSrc?: string | null;
   serverNow: number;
 }
 
@@ -54,7 +59,7 @@ type ServerMessage =
   | { type: "library"; animes?: PublicAnime[] }
   | VideoStatePayload
   | { type: "videoStop" }
-  | { type: "videoError"; message?: string };
+  | { type: "videoError"; message?: string; externalUrl?: string | null };
 
 // ─────────────────────────────────────────────
 // ELEMENTOS
@@ -109,6 +114,21 @@ const openVideoBtn = el<HTMLButtonElement>("#btn-open-video");
 const videoHintEl = el<HTMLParagraphElement>("#video-hint");
 const videoErrorEl = el<HTMLParagraphElement>("#video-error");
 
+// Navegador web (pestaña Web)
+const tabWebBtn = el<HTMLButtonElement>("#tab-web");
+const webPaneEl = el<HTMLDivElement>("#web-pane");
+const webUrlEl = el<HTMLInputElement>("#web-url");
+const webFrameEl = el<HTMLIFrameElement>("#web-frame");
+const webEmptyEl = el<HTMLDivElement>("#web-empty");
+const webBackBtn = el<HTMLButtonElement>("#web-back");
+const webForwardBtn = el<HTMLButtonElement>("#web-forward");
+const webReloadBtn = el<HTMLButtonElement>("#web-reload");
+const webGoBtn = el<HTMLButtonElement>("#web-go");
+const webExternalBtn = el<HTMLButtonElement>("#web-external");
+const webHelpExternalBtn = el<HTMLButtonElement>("#web-help-external");
+const webHelpShareBtn = el<HTMLButtonElement>("#web-help-share");
+const webShareTipEl = el<HTMLDivElement>("#web-share-tip");
+
 const autoplayOverlay = el<HTMLDivElement>("#autoplay-overlay");
 const startBtn = el<HTMLButtonElement>("#btn-start");
 const preparingOverlay = el<HTMLDivElement>("#preparing-overlay");
@@ -147,6 +167,17 @@ let streamOffset = 0;
 let streamPendingStart = 0;
 let streamSeekSeq = -1;
 let streamRetries = 0;
+let codecFailedAttempt: string | null = null;
+
+// Un cliente puede entrar cuando el vídeo ya está en streaming pero el MP4
+// en RAM ya está listo (`memSrc`). Entonces usa el MP4 (Range/seek nativo)
+// sin obligar a los que ya están viendo el flujo a recargar.
+let usingMem = false;
+let memSrcInUse = "";
+
+// Momento local (performance.now) en que se recibió el último estado. Evita
+// depender del reloj de cada usuario para calcular la posición de sync.
+let lastVideoStateAt = 0;
 
 // Reproductor
 type PlayerMode = "local" | "youtube";
@@ -155,6 +186,12 @@ let playerMode: PlayerMode = "local";
 // Pestaña de menú y origen del vídeo
 let videoSource: "youtube" | "direct" = "youtube";
 let youtubeMode: "stream" | "download" | "iframe" = "stream";
+
+// Pestaña activa (Anime / Vídeo / Web) y navegador web.
+type AppTab = "anime" | "video" | "web";
+let webHistory: string[] = [];
+let webHistoryIndex = -1;
+let webNavigated = false;
 
 let socket: WebSocket | null = null;
 let reconnectTimer: number | null = null;
@@ -401,12 +438,19 @@ gifToastClose.addEventListener("click", () => {
 // ─────────────────────────────────────────────
 
 function targetSeconds(state: VideoStatePayload): number {
-  const elapsed = state.paused ? 0 : Math.max(0, Date.now() - state.serverNow);
+  // `positionMs` viene calculado por el servidor en el momento de enviar.
+  // Para no depender del reloj de cada usuario, contamos desde que el cliente
+  // recibió el mensaje (performance.now), no desde `serverNow`.
+  const elapsed = state.paused
+    ? 0
+    : state === lastVideoState && lastVideoStateAt > 0
+      ? Math.max(0, performance.now() - lastVideoStateAt)
+      : Math.max(0, Date.now() - state.serverNow);
   return (state.positionMs + elapsed) / 1000;
 }
 
 function isStream(): boolean {
-  return Boolean(lastVideoState?.stream);
+  return Boolean(lastVideoState?.stream) && !usingMem;
 }
 
 /** Segundos del vídeo en la barra: en streaming suma el desfase de ffmpeg. */
@@ -492,7 +536,7 @@ function updateDuration(): void {
   // En streaming el MP4 fragmentado suele tener duración desconocida
   // (Infinity): manda la duración que nos dio yt-dlp.
   const duration =
-    lastVideoState?.stream
+    lastVideoState && isStream()
       ? known
       : Number.isFinite(videoEl.duration) && videoEl.duration > 0
         ? videoEl.duration
@@ -508,20 +552,37 @@ function updateDuration(): void {
 }
 
 function syncCurrent(state: VideoStatePayload): void {
-  if (state.stream) return;
+  if (isStream()) return;
 
   const target = targetSeconds(state);
 
   if (state.paused) {
     if (!videoEl.paused) videoEl.pause();
+    videoEl.playbackRate = 1;
     if (videoEl.readyState >= 1 && Math.abs(videoEl.currentTime - target) > 1) {
       try { videoEl.currentTime = target; } catch { /* ignorar */ }
     }
     return;
   }
 
-  if (videoEl.readyState >= 1 && Math.abs(videoEl.currentTime - target) > 1.5) {
-    try { videoEl.currentTime = target; } catch { /* ignorar */ }
+  if (videoEl.readyState >= 1) {
+    const drift = target - videoEl.currentTime;
+
+    if (Math.abs(drift) > 1.5) {
+      // Deriva grande: un único salto (p. ej. alguien pausó mucho rato).
+      try { videoEl.currentTime = target; } catch { /* ignorar */ }
+      videoEl.playbackRate = 1;
+    } else if (videoEl.readyState >= 2 && !videoEl.seeking) {
+      // Deriva pequeña: se corrige suavemente con la velocidad de reproducción
+      // (0.9–1.1) en vez de saltar y cortar el vídeo.
+      if (drift > 0.35) {
+        videoEl.playbackRate = Math.min(1.1, 1 + Math.min(0.1, drift * 0.06));
+      } else if (drift < -0.35) {
+        videoEl.playbackRate = Math.max(0.9, 1 + Math.max(-0.1, drift * 0.06));
+      } else {
+        videoEl.playbackRate = 1;
+      }
+    }
   }
 
   if (videoEl.paused) attemptPlay();
@@ -597,6 +658,7 @@ function onYoutubeError(code: number, message?: string): void {
 
 function applyVideoState(state: VideoStatePayload): void {
   lastVideoState = state;
+  lastVideoStateAt = performance.now();
   const wasPlayer = playerActive;
   playerActive = true;
 
@@ -671,6 +733,8 @@ function applyVideoState(state: VideoStatePayload): void {
     currentVideo = null;
     pendingSeekSeconds = null;
     seeking = false;
+    usingMem = false;
+    memSrcInUse = "";
     hideAutoplay();
     showPreparing(
       state.progress ?? 0,
@@ -696,11 +760,39 @@ function applyVideoState(state: VideoStatePayload): void {
   //    Se recarga solo al entrar o al hacer seek (seekSeq cambia). ──
   if (state.stream) {
     const seq = state.seekSeq ?? 0;
-    const needsReload = isNew || seq !== streamSeekSeq;
+    const memSrc = state.memSrc ?? "";
+    const seeked = seq !== streamSeekSeq;
+    // Un cliente nuevo, un seek (que ya iba a recargar) o un cambio de códec
+    // entran por el MP4 en RAM si está listo. Los que ya ven el flujo sin
+    // seek NO se recargan: no se corta la reproducción.
+    const shouldUseMem =
+      Boolean(memSrc) &&
+      memSrc !== memSrcInUse &&
+      (isNew || seeked || usingMem);
+    const needsReload = isNew || (!usingMem && seeked);
 
     currentVideo = { animeId, episodeId };
 
+    if (shouldUseMem) {
+      usingMem = true;
+      memSrcInUse = memSrc;
+      streamSeekSeq = seq;
+      streamRetries = 0;
+      streamOffset = 0;
+      seeking = false;
+      pendingSeekSeconds = targetSeconds(state);
+      hideAutoplay();
+      videoEl.preload = "auto";
+      videoEl.src = memSrc;
+      videoEl.load();
+      updateDuration();
+      updatePlayPause(state.paused);
+      return;
+    }
+
     if (needsReload) {
+      usingMem = false;
+      memSrcInUse = "";
       streamSeekSeq = seq;
       streamRetries = 0;
       pendingSeekSeconds = null;
@@ -711,6 +803,10 @@ function applyVideoState(state: VideoStatePayload): void {
       videoEl.preload = "auto";
       videoEl.src = streamSrc(episodeId, streamPendingStart);
       videoEl.load();
+    } else if (usingMem) {
+      // Mismo MP4 en RAM: sigue los seeks/sync sin recargar el flujo.
+      streamSeekSeq = seq;
+      syncCurrent(state);
     } else if (state.paused) {
       if (!videoEl.paused) videoEl.pause();
     } else if (videoEl.paused) {
@@ -722,10 +818,14 @@ function applyVideoState(state: VideoStatePayload): void {
     return;
   }
 
+  usingMem = false;
+  memSrcInUse = "";
   streamSeekSeq = -1;
   streamOffset = 0;
   streamRetries = 0;
-  videoEl.preload = "metadata";
+  // YouTube en MP4: precarga para evitar cortes al empezar. El anime sigue
+  // con `metadata` (no se toca su comportamiento).
+  videoEl.preload = isYoutube ? "auto" : "metadata";
 
   if (isNew) {
     currentVideo = { animeId, episodeId };
@@ -751,6 +851,8 @@ function stopLocalVideo(): void {
   streamPendingStart = 0;
   streamSeekSeq = -1;
   streamRetries = 0;
+  usingMem = false;
+  memSrcInUse = "";
   playerActive = false;
 
   hideAutoplay();
@@ -789,7 +891,7 @@ function togglePlay(): void {
   if (!currentVideo || playerMode !== "local") return;
 
   // Si el flujo de YouTube se cortó, un clic lo recarga en la posición actual.
-  if (lastVideoState?.stream && videoEl.error) {
+  if (isStream() && videoEl.error && lastVideoState) {
     send({ type: "videoResume" });
     reloadStream(targetSeconds(lastVideoState));
     return;
@@ -805,10 +907,14 @@ function togglePlay(): void {
 }
 
 // Eventos del elemento <video>
+videoEl.addEventListener("loadstart", () => {
+  codecFailedAttempt = null; // nuevo intento puede notificar videoCodecFailed una vez
+  videoEl.playbackRate = 1;
+});
 videoEl.addEventListener("loadedmetadata", () => {
   // Streaming: ffmpeg arranca en ?t= y normalmente reinicia a 0; guarda el
   // desfase para que la barra y el tiempo muestren la posición real.
-  if (lastVideoState?.stream) {
+  if (isStream()) {
     const base = Number.isFinite(videoEl.currentTime) ? videoEl.currentTime : 0;
     streamOffset = Math.max(0, streamPendingStart - base);
   }
@@ -880,17 +986,76 @@ videoEl.addEventListener("error", () => {
     videoEl.currentSrc
   );
 
+  // ── Fallback de códec (YouTube): NO reintentar mismo archivo. ──
+  // `MEDIA_ERR_SRC_NOT_SUPPORTED` (4) o `DECODER_ERROR_NOT_SUPPORTED`.
+  // UNA vez por intento; no "Reconectando". Anime `/media` no entra.
+  const message = videoEl.error?.message ?? "";
+  const isDecoderError =
+    lastVideoState?.sourceType === "youtube" &&
+    (code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED ||
+      message.includes("DECODER_ERROR_NOT_SUPPORTED"));
+
+  if (isDecoderError && currentVideo && lastVideoState) {
+    const videoId =
+      lastVideoState.episodeId ??
+      extractYoutubeId(lastVideoState.src) ??
+      extractYoutubeId(videoEl.currentSrc) ??
+      "";
+    const codec =
+      lastVideoState.codec ??
+      lastVideoState.requestedCodec ??
+      "unknown";
+    const route = isStream()
+      ? "stream"
+      : usingMem
+        ? "mem"
+        : lastVideoState.src.startsWith("/yt/")
+          ? "download"
+          : "mem";
+    const attemptKey = `${videoId}|${codec}|${lastVideoState.seekSeq ?? 0}|${videoEl.currentSrc}`;
+
+    if (videoId && codecFailedAttempt !== attemptKey) {
+      codecFailedAttempt = attemptKey;
+      hideAutoplay();
+      send({
+        type: "videoCodecFailed",
+        videoId,
+        codec,
+        route,
+      });
+      return; // no `Reconectando`, no `reloadStream`, no reintento mismo archivo
+    }
+  }
+
+  // Si el flujo falla pero el MP4 en RAM ya está listo, cambia a él sin
+  // volver a descargar: es más estable y permite seek instantáneo.
+  const streamState = lastVideoState;
+  if (isStream() && streamState?.memSrc) {
+    usingMem = true;
+    memSrcInUse = streamState.memSrc;
+    streamSeekSeq = streamState.seekSeq ?? 0;
+    streamRetries = 0;
+    streamOffset = 0;
+    seeking = false;
+    pendingSeekSeconds = Math.max(0, targetSeconds(streamState));
+    hideAutoplay();
+    videoEl.preload = "auto";
+    videoEl.src = streamState.memSrc;
+    videoEl.load();
+    return;
+  }
+
   // Streaming: un corte del flujo o un fallo al arrancar ffmpeg es
   // recuperable. Reintenta desde la posición actual antes de rendirse.
-  if (lastVideoState?.stream && streamRetries < 2) {
+  if (isStream() && streamState && streamRetries < 4) {
     streamRetries += 1;
-    const position = Math.max(0, targetSeconds(lastVideoState));
-    playerTitleEl.textContent = `Reconectando vídeo… (${streamRetries}/2)`;
+    const position = Math.max(0, targetSeconds(streamState));
+    playerTitleEl.textContent = `Reconectando vídeo… (${streamRetries}/4)`;
 
     window.setTimeout(() => {
-      if (!lastVideoState?.stream || !currentVideo) return;
+      if (!isStream() || !currentVideo) return;
       reloadStream(position);
-    }, 600);
+    }, 500 * streamRetries);
     return;
   }
 
@@ -919,11 +1084,15 @@ seekEl.addEventListener("change", () => {
   timeCurrentEl.textContent = formatTime(position);
 
   // En streaming no se puede seekear el flujo en curso: se pide al
-  // servidor y todos recargan /yt-stream desde esa posición.
+  // servidor y todos recargan /yt-stream desde esa posición. Si este cliente
+  // está usando el MP4 en RAM (`memSrc`), además busca localmente al instante.
   if (lastVideoState?.stream) {
     if (currentVideo) {
       send({ type: "videoSeek", positionMs: Math.round(position * 1000) });
       saveProgress(currentVideo.animeId, currentVideo.episodeId, position);
+    }
+    if (!isStream()) {
+      try { videoEl.currentTime = position; } catch { /* ignorar */ }
     }
     return;
   }
@@ -1078,15 +1247,105 @@ document.addEventListener("fullscreenchange", updateFullscreenIcon);
 // MENÚ: ANIME vs VÍDEO
 // ─────────────────────────────────────────────
 
-function setActiveTab(tab: "anime" | "video"): void {
-  const anime = tab === "anime";
+function setActiveTab(tab: AppTab): void {
+  const isAnime = tab === "anime";
+  const isVideo = tab === "video";
+  const isWeb = tab === "web";
 
-  tabAnimeBtn.classList.toggle("active", anime);
-  tabVideoBtn.classList.toggle("active", !anime);
-  tabAnimeBtn.setAttribute("aria-selected", String(anime));
-  tabVideoBtn.setAttribute("aria-selected", String(!anime));
-  animePaneEl.classList.toggle("hidden", !anime);
-  videoPaneEl.classList.toggle("hidden", anime);
+  tabAnimeBtn.classList.toggle("active", isAnime);
+  tabVideoBtn.classList.toggle("active", isVideo);
+  tabWebBtn.classList.toggle("active", isWeb);
+  tabAnimeBtn.setAttribute("aria-selected", String(isAnime));
+  tabVideoBtn.setAttribute("aria-selected", String(isVideo));
+  tabWebBtn.setAttribute("aria-selected", String(isWeb));
+
+  animePaneEl.classList.toggle("hidden", !isAnime);
+  videoPaneEl.classList.toggle("hidden", !isVideo);
+  webPaneEl.classList.toggle("hidden", !isWeb);
+
+  document.body.classList.toggle("web-active", isWeb);
+}
+
+// ─────────────────────────────────────────────
+// NAVEGADOR WEB (pestaña Web)
+// ─────────────────────────────────────────────
+
+/** Acepta `dominio.com`, `https://…`; rechaza esquemas peligrosos. */
+function normalizeWebUrl(raw: string): string | null {
+  const value = raw.trim();
+  if (!value) return null;
+  if (/^https?:\/\//i.test(value)) return value;
+  // Cualquier otro esquema (javascript:, data:, file:) se rechaza.
+  if (/^[a-z][a-z0-9+.-]*:/i.test(value)) return null;
+  return `https://${value}`;
+}
+
+function currentWebUrl(): string {
+  return webHistory[webHistoryIndex] ?? normalizeWebUrl(webUrlEl.value) ?? "";
+}
+
+function updateWebNavButtons(): void {
+  webBackBtn.disabled = webHistoryIndex <= 0;
+  webForwardBtn.disabled = webHistoryIndex >= webHistory.length - 1;
+}
+
+function webNavigate(raw: string, push = true): void {
+  const url = normalizeWebUrl(raw);
+  if (!url) {
+    webUrlEl.focus();
+    return;
+  }
+
+  if (push) {
+    webHistory = webHistory.slice(0, webHistoryIndex + 1);
+    if (webHistory[webHistoryIndex] !== url) {
+      webHistory.push(url);
+      webHistoryIndex = webHistory.length - 1;
+    }
+  }
+
+  webUrlEl.value = url;
+  webNavigated = true;
+  webEmptyEl.classList.add("hidden");
+  webFrameEl.src = url;
+  updateWebNavButtons();
+}
+
+function webBack(): void {
+  if (webHistoryIndex <= 0) return;
+  webHistoryIndex -= 1;
+  webNavigate(webHistory[webHistoryIndex], false);
+}
+
+function webForward(): void {
+  if (webHistoryIndex >= webHistory.length - 1) return;
+  webHistoryIndex += 1;
+  webNavigate(webHistory[webHistoryIndex], false);
+}
+
+function webReload(): void {
+  const url = currentWebUrl();
+  if (url) webNavigate(url, false);
+}
+
+async function openWebExternal(): Promise<void> {
+  const url = currentWebUrl();
+  if (!url) return;
+
+  try {
+    if (discordSdk) {
+      await discordSdk.commands.openExternalLink({ url });
+      return;
+    }
+  } catch (err) {
+    console.warn("[Activity] openExternalLink falló (web), uso window.open:", err);
+  }
+
+  try {
+    window.open(url, "_blank", "noopener,noreferrer");
+  } catch (err) {
+    console.warn("[Activity] No se pudo abrir la web externa:", err);
+  }
 }
 
 function setVideoSource(source: "youtube" | "direct"): void {
@@ -1245,6 +1504,29 @@ function startVideoFromInput(): void {
 
 tabAnimeBtn.addEventListener("click", () => setActiveTab("anime"));
 tabVideoBtn.addEventListener("click", () => setActiveTab("video"));
+tabWebBtn.addEventListener("click", () => setActiveTab("web"));
+
+// Navegador web
+webGoBtn.addEventListener("click", () => webNavigate(webUrlEl.value));
+webBackBtn.addEventListener("click", webBack);
+webForwardBtn.addEventListener("click", webForward);
+webReloadBtn.addEventListener("click", webReload);
+webExternalBtn.addEventListener("click", () => void openWebExternal());
+webHelpExternalBtn.addEventListener("click", () => void openWebExternal());
+webHelpShareBtn.addEventListener("click", () => {
+  webShareTipEl.classList.toggle("hidden");
+});
+webUrlEl.addEventListener("keydown", (event) => {
+  if (event.key === "Enter") {
+    event.preventDefault();
+    webNavigate(webUrlEl.value);
+  }
+});
+webFrameEl.addEventListener("load", () => {
+  // El `load` inicial (about:blank) no debe ocultar la ayuda.
+  if (webNavigated) webEmptyEl.classList.add("hidden");
+});
+
 srcYoutubeBtn.addEventListener("click", () => setVideoSource("youtube"));
 srcDirectBtn.addEventListener("click", () => setVideoSource("direct"));
 modeStreamBtn.addEventListener("click", () => setYoutubeMode("stream"));
@@ -1356,13 +1638,19 @@ function handleMessage(raw: string): void {
     case "videoStop":
       stopLocalVideo();
       break;
-    case "videoError":
+    case "videoError": {
       console.warn("[Activity] Error del servidor:", message.message);
       hidePreparing();
+      const externalUrl = message.externalUrl ?? currentYoutubeUrl ?? null;
       stopLocalVideo();
+      // `stopLocalVideo` limpia estado; conserva URL para "Abrir en YouTube".
+      currentYoutubeUrl = externalUrl;
+      openYoutubeBtn.classList.toggle("hidden", !externalUrl);
+      hideAutoplay();
       setActiveTab("video");
       showVideoError(message.message || "No se pudo reproducir.");
       break;
+    }
     default:
       break;
   }
@@ -1434,6 +1722,10 @@ async function main(): Promise<void> {
       playerMode,
       youtubeMode,
       sourceType: lastVideoState?.sourceType ?? null,
+      // Part 10: códec que el servidor dice haber enviado.
+      codec: lastVideoState?.codec ?? null,
+      memSrc: lastVideoState?.memSrc ?? null,
+      usingMem,
     }),
   });
 

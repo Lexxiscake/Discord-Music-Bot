@@ -26,6 +26,10 @@ export interface YoutubeJob {
   durationMs: number;
   file: string | null;
   error: string | null;
+  /** Códec real de vídeo normalizado (`av01`/`vp09`/`avc1`/`unknown`/...). */
+  codec: string;
+  /** Códec pedido al preparar (`av01`/`vp09`/`avc1`). */
+  requestedCodec?: string;
 }
 
 type Listener = (job: YoutubeJob) => void;
@@ -41,6 +45,20 @@ const running = new Map<string, Promise<void>>();
 const streamCache = new Map<string, StreamSources>();
 const streamInflight = new Map<string, Promise<StreamSources>>();
 
+/** Clave de caché que incluye códec: cambiar códec no sirve archivo viejo. */
+function jobKey(videoId: string, codec?: string | null): string {
+  return `${videoId}|${normalizeCodec(codec ?? "unknown")}`;
+}
+
+function sourceKey(videoId: string, codec?: string | null): string {
+  const c = normalizeCodec(codec ?? "unknown");
+  return `${videoId}|${c}`;
+}
+
+function codecCachePart(codec?: string | null): string {
+  return normalizeCodec(codec ?? "unknown").replace(/[^a-zA-Z0-9_-]/g, "_");
+}
+
 let cacheDirValue: string | null = null;
 let ytdlpValue: string | null = null;
 
@@ -53,6 +71,71 @@ export interface StreamSources {
   title: string;
   durationMs: number;
   expiresAt: number;
+  /** Códec pedido normalizado (av01|vp09|avc1|otro). */
+  requestedCodec?: string;
+  /** Códec real de vídeo reportado por yt-dlp (`vcodec`). */
+  codec: string;
+  /** Códec real de audio reportado por yt-dlp (`acodec`). */
+  audioCodec?: string;
+}
+
+/** Códecs soportados en `YT_PREFERRED_CODECS`. */
+export const SUPPORTED_CODECS = ["av01", "vp09", "avc1"] as const;
+export type SupportedCodec = (typeof SUPPORTED_CODECS)[number];
+export const DEFAULT_PREFERRED_CODECS = "av01,vp09,avc1";
+
+/** Normaliza `av01.*`, `vp9`, `vp09.*`, `avc1.*`, `h264`... a familia. */
+export function normalizeCodec(value: string | null | undefined): string {
+  const v = String(value ?? "").trim().toLowerCase();
+  if (!v || v === "none" || v === "null") return "unknown";
+  if (v.startsWith("av01") || v.startsWith("av1")) return "av01";
+  if (v.startsWith("vp09") || v.startsWith("vp9")) return "vp09";
+  if (v.startsWith("avc1") || v.startsWith("h264") || v === "avc") return "avc1";
+  return v.split(/[.\s,]/)[0] || "unknown";
+}
+
+export function isSupportedCodec(value: string): value is SupportedCodec {
+  return (SUPPORTED_CODECS as readonly string[]).includes(value);
+}
+
+/** Lista ordenada. `YT_PREFERRED_CODECS`, default `av01,vp09,avc1`. */
+export function preferredCodecs(): SupportedCodec[] {
+  const configured = process.env.YT_PREFERRED_CODECS?.trim();
+  const raw = configured && configured.length > 0 ? configured : DEFAULT_PREFERRED_CODECS;
+
+  const codecs: SupportedCodec[] = [];
+  for (const part of raw.split(",")) {
+    const codec = normalizeCodec(part);
+    if (isSupportedCodec(codec) && !codecs.includes(codec)) codecs.push(codec);
+  }
+
+  return codecs.length > 0 ? codecs : [...SUPPORTED_CODECS];
+}
+
+/** Si se pasa una lista ordenada, se respeta; `codec` opcional es reintento. */
+function orderedCodecList(codecs?: readonly string[]): SupportedCodec[] {
+  if (!codecs || codecs.length === 0) return preferredCodecs();
+
+  const out: SupportedCodec[] = [];
+  for (const part of codecs) {
+    const codec = normalizeCodec(part);
+    if (isSupportedCodec(codec) && !out.includes(codec)) out.push(codec);
+  }
+
+  return out.length > 0 ? out : preferredCodecs();
+}
+
+function inferCodecFromUrl(url: string): string {
+  try {
+    const parsed = new URL(url);
+    return normalizeCodec(
+      parsed.searchParams.get("vcodec") ??
+        parsed.searchParams.get("codec") ??
+        null
+    );
+  } catch {
+    return "unknown";
+  }
 }
 
 // ─────────────────────────────────────────────
@@ -122,13 +205,19 @@ export function ffmpegPath(): string {
   return process.env.FFMPEG_PATH?.trim() || "ffmpeg";
 }
 
-function formatSelector(): string {
+function formatSelector(codecs?: readonly string[]): string {
   const height = maxHeight();
-  // 1) H.264 + AAC (máxima compatibilidad con Chromium).
-  // 2) Cualquier códec con la resolución pedida.
-  // 3) Lo mejor disponible.
+  // Lista ordenada de códecs de vídeo; audio siempre prioriza mp4a/AAC.
+  // `YT_PREFERRED_CODECS`, default `av01,vp09,avc1`. Se conserva `-c copy`.
+  const preferred = orderedCodecList(codecs);
+  const ordered = preferred.map(
+    (codec) =>
+      `bv*[height<=${height}][vcodec^=${codec}]+ba[acodec^=mp4a]`
+  );
+
   return [
-    `bv*[height<=${height}][vcodec^=avc1]+ba[acodec^=mp4a]`,
+    ...ordered,
+    // Respaldo final: selectores actuales SIN filtro de códec.
     `bv*[height<=${height}]+ba`,
     `b[ext=mp4]`,
     `b`,
@@ -140,7 +229,7 @@ function formatSelector(): string {
 // ─────────────────────────────────────────────
 
 function emit(job: YoutubeJob): void {
-  const set = listeners.get(job.videoId);
+  const set = listeners.get(jobKey(job.videoId, job.codec));
   if (!set || set.size === 0) return;
 
   for (const listener of set) {
@@ -160,9 +249,18 @@ interface Metadata {
   title: string;
   durationMs: number;
   live: boolean;
+  /** Códec real de vídeo que reporta yt-dlp. */
+  vcodec: string;
+  /** Códec real de audio que reporta yt-dlp. */
+  acodec?: string;
 }
 
-function readMetadata(videoId: string): Promise<Metadata> {
+function readMetadata(
+  videoId: string,
+  codecs?: readonly string[]
+): Promise<Metadata> {
+  const fallback: Metadata = { title: "", durationMs: 0, live: false, vcodec: "unknown" };
+
   return new Promise((resolve) => {
     execFile(
       ytDlpPath(),
@@ -171,12 +269,14 @@ function readMetadata(videoId: string): Promise<Metadata> {
         "--no-warnings",
         "--skip-download",
         "--dump-single-json",
+        "-f",
+        formatSelector(codecs),
         `https://www.youtube.com/watch?v=${videoId}`,
       ],
       { timeout: 90_000, maxBuffer: 32 * 1024 * 1024, windowsHide: true },
       (err, stdout) => {
         if (err || !stdout) {
-          resolve({ title: "", durationMs: 0, live: false });
+          resolve(fallback);
           return;
         }
 
@@ -186,24 +286,140 @@ function readMetadata(videoId: string): Promise<Metadata> {
             duration?: number;
             is_live?: boolean;
             live_status?: string;
+            vcodec?: string;
+            acodec?: string;
+            requested_formats?: Array<{ vcodec?: string; acodec?: string }>;
+            requested_downloads?: Array<{ vcodec?: string; acodec?: string }>;
           };
           const status = String(data.live_status ?? "");
+          const requested =
+            data.requested_formats ?? data.requested_downloads ?? [];
+
+          const videoFormat = requested.find(
+            (f) => f.vcodec && normalizeCodec(f.vcodec) !== "unknown"
+          );
+          const audioFormat = requested.find(
+            (f) => f.acodec && normalizeCodec(f.acodec) !== "unknown"
+          );
+
           resolve({
             title: String(data.title ?? "").trim(),
             durationMs: Math.round(Number(data.duration ?? 0) * 1000),
             live: Boolean(data.is_live) || status === "is_live" || status === "is_upcoming",
+            vcodec: normalizeCodec(
+              videoFormat?.vcodec ?? data.vcodec ?? null
+            ),
+            acodec: normalizeCodec(
+              audioFormat?.acodec ?? data.acodec ?? null
+            ),
           });
         } catch {
-          resolve({ title: "", durationMs: 0, live: false });
+          resolve(fallback);
         }
       }
     );
   });
 }
 
-function download(videoId: string, job: YoutubeJob): Promise<void> {
+interface YoutubeInfo {
+  metadata: Metadata;
+  urls: string[];
+}
+
+/**
+ * Una sola llamada a yt-dlp (`-J`) que devuelve metadatos y URLs directas.
+ * Ahorra un proceso y una petición a YouTube por vídeo (arranque más rápido).
+ * Devuelve `null` si no se puede usar; entonces se cae a `-g` + metadata.
+ */
+function readYoutubeInfo(
+  videoId: string,
+  codecs?: readonly string[]
+): Promise<YoutubeInfo | null> {
+  return new Promise((resolve) => {
+    execFile(
+      ytDlpPath(),
+      [
+        "--no-playlist",
+        "--no-warnings",
+        "--skip-download",
+        "--dump-single-json",
+        "-f",
+        formatSelector(codecs),
+        `https://www.youtube.com/watch?v=${videoId}`,
+      ],
+      { timeout: 90_000, maxBuffer: 32 * 1024 * 1024, windowsHide: true },
+      (err, stdout) => {
+        if (err || !stdout) {
+          resolve(null);
+          return;
+        }
+
+        try {
+          const data = JSON.parse(stdout) as {
+            title?: string;
+            duration?: number;
+            is_live?: boolean;
+            live_status?: string;
+            vcodec?: string;
+            acodec?: string;
+            requested_formats?: Array<{
+              vcodec?: string;
+              acodec?: string;
+              url?: string;
+            }>;
+          };
+
+          const requested = data.requested_formats ?? [];
+          const urls = requested
+            .map((f) => (typeof f.url === "string" ? f.url : ""))
+            .filter((url) => /^https?:\/\//i.test(url));
+
+          if (urls.length === 0) {
+            resolve(null);
+            return;
+          }
+
+          const status = String(data.live_status ?? "");
+          const videoFormat = requested.find(
+            (f) => f.vcodec && normalizeCodec(f.vcodec) !== "unknown"
+          );
+          const audioFormat = requested.find(
+            (f) => f.acodec && normalizeCodec(f.acodec) !== "unknown"
+          );
+
+          resolve({
+            urls,
+            metadata: {
+              title: String(data.title ?? "").trim(),
+              durationMs: Math.round(Number(data.duration ?? 0) * 1000),
+              live:
+                Boolean(data.is_live) ||
+                status === "is_live" ||
+                status === "is_upcoming",
+              vcodec: normalizeCodec(videoFormat?.vcodec ?? data.vcodec ?? null),
+              acodec: normalizeCodec(audioFormat?.acodec ?? data.acodec ?? null),
+            },
+          });
+        } catch {
+          resolve(null);
+        }
+      }
+    );
+  });
+}
+
+function download(
+  videoId: string,
+  job: YoutubeJob,
+  codecs?: readonly string[]
+): Promise<void> {
   return new Promise((resolve, reject) => {
-    const output = path.join(cacheDir(), `${videoId}.%(ext)s`);
+    const requestedCodec = orderedCodecList(codecs)[0] ?? "unknown";
+    // La clave de caché incluye códec: no se sirve archivo viejo tras retry.
+    const output = path.join(
+      cacheDir(),
+      `${videoId}.${codecCachePart(requestedCodec)}.%(ext)s`
+    );
     const args = [
       "--no-playlist",
       "--no-warnings",
@@ -216,7 +432,7 @@ function download(videoId: string, job: YoutubeJob): Promise<void> {
       "--fragment-retries",
       "5",
       "-f",
-      formatSelector(),
+      formatSelector(codecs),
       "--merge-output-format",
       "mp4",
       "-o",
@@ -299,11 +515,13 @@ function download(videoId: string, job: YoutubeJob): Promise<void> {
   });
 }
 
-function findOutput(videoId: string): string | null {
+function findOutput(videoId: string, codec?: string | null): string | null {
   try {
+    const codecPart = codec ? codecCachePart(codec) : null;
+    const prefix = codecPart ? `${videoId}.${codecPart}.` : `${videoId}.`;
     const files = fs
       .readdirSync(cacheDir(), { withFileTypes: true })
-      .filter((entry) => entry.isFile() && entry.name.startsWith(`${videoId}.`))
+      .filter((entry) => entry.isFile() && entry.name.startsWith(prefix))
       .filter((entry) => !entry.name.endsWith(".part"))
       .filter((entry) => VIDEO_EXTS.has(path.extname(entry.name).toLowerCase()))
       .map((entry) => {
@@ -385,14 +603,18 @@ function cleanupCache(): void {
 // API PÚBLICA
 // ─────────────────────────────────────────────
 
-function start(videoId: string): void {
-  if (running.has(videoId)) return;
+function start(videoId: string, key: string, codecs: readonly string[]): void {
+  if (running.has(key)) return;
 
-  const job = jobs.get(videoId);
+  const job = jobs.get(key);
   if (!job) return;
 
+  const ordered = orderedCodecList(codecs);
+  const requestedCodec = ordered[0] ?? "unknown";
+  const runningKey = key;
+
   const promise = (async () => {
-    const metadata = await readMetadata(videoId);
+    const metadata = await readMetadata(videoId, ordered);
     if (metadata.title) job.title = metadata.title;
     if (metadata.durationMs) job.durationMs = metadata.durationMs;
     emit(job);
@@ -401,11 +623,16 @@ function start(videoId: string): void {
       throw new Error("Los directos de YouTube no se pueden preparar; ábrelo en YouTube.");
     }
 
-    await download(videoId, job);
+    await download(videoId, job, ordered);
 
-    const file = findOutput(videoId);
+    const file = findOutput(videoId, requestedCodec);
     if (!file) throw new Error("yt-dlp no generó ningún archivo de vídeo.");
 
+    // Códec real (yt-dlp `vcodec`; ffprobe se usa al servir/loggear).
+    job.codec = metadata.vcodec !== "unknown"
+      ? metadata.vcodec
+      : requestedCodec;
+    job.requestedCodec = requestedCodec;
     job.file = file;
     job.status = "ready";
     job.phase = "done";
@@ -421,11 +648,11 @@ function start(videoId: string): void {
       emit(job);
     })
     .finally(() => {
-      running.delete(videoId);
+      running.delete(runningKey);
       cleanupCache();
     });
 
-  running.set(videoId, promise);
+  running.set(runningKey, promise);
 }
 
 export function isValidYoutubeId(videoId: string): boolean {
@@ -435,25 +662,31 @@ export function isValidYoutubeId(videoId: string): boolean {
 /**
  * Devuelve el estado actual del vídeo y arranca la preparación si hace falta.
  * El listener recibe el estado inmediato y cada actualización.
+ * `codecs` es lista ordenada (`orderedCodecsForGuild`); entra en clave de caché.
  */
 export function prepareYoutube(
   videoId: string,
-  listener: Listener
+  listener: Listener,
+  codecs?: readonly string[]
 ): { job: YoutubeJob; unsubscribe: () => void } {
   if (!isValidYoutubeId(videoId)) {
     throw new Error("ID de YouTube no válido.");
   }
 
-  let job = jobs.get(videoId);
+  const ordered = orderedCodecList(codecs);
+  const requestedCodec = ordered[0] ?? "unknown";
+  const key = jobKey(videoId, requestedCodec);
+
+  let job = jobs.get(key);
 
   // Archivo borrado o preparación fallida: se puede reintentar.
   if (job && job.status === "ready" && (!job.file || !exists(job.file))) {
-    jobs.delete(videoId);
+    jobs.delete(key);
     job = undefined;
   }
 
-  if (job && job.status === "error" && !running.has(videoId)) {
-    jobs.delete(videoId);
+  if (job && job.status === "error" && !running.has(key)) {
+    jobs.delete(key);
     job = undefined;
   }
 
@@ -467,15 +700,17 @@ export function prepareYoutube(
       durationMs: 0,
       file: null,
       error: null,
+      codec: requestedCodec,
+      requestedCodec,
     };
-    jobs.set(videoId, job);
-    start(videoId);
+    jobs.set(key, job);
+    start(videoId, key, ordered);
   }
 
-  let set = listeners.get(videoId);
+  let set = listeners.get(key);
   if (!set) {
     set = new Set<Listener>();
-    listeners.set(videoId, set);
+    listeners.set(key, set);
   }
   set.add(listener);
 
@@ -485,22 +720,27 @@ export function prepareYoutube(
   return {
     job,
     unsubscribe: () => {
-      const current = listeners.get(videoId);
+      const current = listeners.get(key);
       if (!current) return;
       current.delete(listener);
-      if (current.size === 0) listeners.delete(videoId);
+      if (current.size === 0) listeners.delete(key);
     },
   };
 }
 
 /** Archivo MP4 listo para servir, o null si aún no está preparado. */
-export function youtubeFile(videoId: string): string | null {
+export function youtubeFile(videoId: string, codec?: string | null): string | null {
   if (!isValidYoutubeId(videoId)) return null;
 
-  const job = jobs.get(videoId);
-  if (job?.status === "ready" && job.file && exists(job.file)) return job.file;
+  const requestedCodec = codec ? normalizeCodec(codec) : null;
+  const key = requestedCodec ? jobKey(videoId, requestedCodec) : null;
 
-  const found = findOutput(videoId);
+  if (key) {
+    const job = jobs.get(key);
+    if (job?.status === "ready" && job.file && exists(job.file)) return job.file;
+  }
+
+  const found = findOutput(videoId, requestedCodec);
   if (found) return found;
 
   return null;
@@ -519,6 +759,8 @@ export function youtubeStatus(videoId: string): Omit<YoutubeJob, "file"> | null 
     title: job.title,
     durationMs: job.durationMs,
     error: job.error,
+    codec: job.codec,
+    requestedCodec: job.requestedCodec,
   };
 }
 
@@ -526,7 +768,10 @@ export function youtubeStatus(videoId: string): Omit<YoutubeJob, "file"> | null 
 // STREAMING (sin guardar en disco)
 // ─────────────────────────────────────────────
 
-function readStreamUrls(videoId: string): Promise<string[]> {
+function readStreamUrls(
+  videoId: string,
+  codecs?: readonly string[]
+): Promise<string[]> {
   return new Promise((resolve, reject) => {
     execFile(
       ytDlpPath(),
@@ -534,7 +779,7 @@ function readStreamUrls(videoId: string): Promise<string[]> {
         "--no-playlist",
         "--no-warnings",
         "-f",
-        formatSelector(),
+        formatSelector(codecs),
         "-g",
         `https://www.youtube.com/watch?v=${videoId}`,
       ],
@@ -572,22 +817,43 @@ function sizeInfo(url: string): { size: number; durationSeconds: number } {
  * URLs directas de vídeo/audio de YouTube para hacer streaming (sin disco).
  * Se cachean 20 minutos: las URLs de googlevideo caducan (~6 h).
  */
-export async function resolveStreamSources(videoId: string): Promise<StreamSources> {
+export async function resolveStreamSources(
+  videoId: string,
+  codecs?: readonly string[] | string
+): Promise<StreamSources> {
   if (!isValidYoutubeId(videoId)) {
     throw new Error("ID de YouTube no válido.");
   }
 
-  const cached = streamCache.get(videoId);
+  const ordered =
+    typeof codecs === "string"
+      ? orderedCodecList([codecs])
+      : orderedCodecList(codecs);
+  const requestedCodec = ordered[0] ?? "unknown";
+  const key = sourceKey(videoId, requestedCodec);
+
+  const cached = streamCache.get(key);
   if (cached && cached.expiresAt > Date.now()) return cached;
 
-  const pending = streamInflight.get(videoId);
+  const pending = streamInflight.get(key);
   if (pending) return pending;
 
   const promise = (async (): Promise<StreamSources> => {
-    const [urls, metadata] = await Promise.all([
-      readStreamUrls(videoId),
-      readMetadata(videoId),
-    ]);
+    // Camino rápido: una sola llamada a yt-dlp da metadatos + URLs.
+    const info = await readYoutubeInfo(videoId, ordered);
+
+    let urls: string[];
+    let metadata: Metadata;
+
+    if (info) {
+      urls = info.urls;
+      metadata = info.metadata;
+    } else {
+      [urls, metadata] = await Promise.all([
+        readStreamUrls(videoId, ordered),
+        readMetadata(videoId, ordered),
+      ]);
+    }
 
     if (metadata.live) {
       throw new Error(
@@ -615,13 +881,21 @@ export async function resolveStreamSources(videoId: string): Promise<StreamSourc
         metadata.durationMs ||
         Math.round(Math.max(video.durationSeconds, audio.durationSeconds) * 1000),
       expiresAt: Date.now() + 20 * 60_000,
+      requestedCodec,
+      codec:
+        metadata.vcodec !== "unknown"
+          ? metadata.vcodec
+          : inferCodecFromUrl(videoUrl) !== "unknown"
+            ? inferCodecFromUrl(videoUrl)
+            : requestedCodec,
+      audioCodec: metadata.acodec ?? "unknown",
     };
 
-    streamCache.set(videoId, sources);
+    streamCache.set(key, sources);
     return sources;
-  })().finally(() => streamInflight.delete(videoId));
+  })().finally(() => streamInflight.delete(key));
 
-  streamInflight.set(videoId, promise);
+  streamInflight.set(key, promise);
   return promise;
 }
 
@@ -638,6 +912,7 @@ export function spawnStreamProcess(
 ): ChildProcess {
   const seek = String(Math.max(0, Math.floor(startSeconds)));
   const base = localBase.replace(/\/+$/, "");
+  const codecQuery = `?codec=${encodeURIComponent(sources.requestedCodec ?? sources.codec ?? "unknown")}`;
 
   const args = [
     "-hide_banner",
@@ -647,11 +922,16 @@ export function spawnStreamProcess(
     "-ss",
     seek,
     "-i",
-    `${base}/yt-raw/${sources.videoId}/v`,
+    `${base}/yt-raw/${sources.videoId}/v${codecQuery}`,
   ];
 
   if (sources.audioUrl) {
-    args.push("-ss", seek, "-i", `${base}/yt-raw/${sources.videoId}/a`);
+    args.push(
+      "-ss",
+      seek,
+      "-i",
+      `${base}/yt-raw/${sources.videoId}/a${codecQuery}`
+    );
   }
 
   args.push("-map", "0:v:0");
@@ -688,6 +968,12 @@ export interface BufferedYoutube {
   durationMs: number;
   createdAt: number;
   expiresAt: number;
+  /** Códec real del archivo (`ffprobe` si está, si no `vcodec` de yt-dlp). */
+  codec: string;
+  /** Códec pedido (`av01`/`vp09`/`avc1`). */
+  requestedCodec?: string;
+  /** Códec real de audio si se conoce. */
+  audioCodec?: string;
 }
 
 const buffered = new Map<string, BufferedYoutube>();
@@ -727,24 +1013,42 @@ function bufferWaitMs(): number {
   return valid * 1000;
 }
 
+/**
+ * Tiempo máximo real que puede tardar el remux a RAM. Es independiente de
+ * `YT_BUFFER_WAIT_SECONDS` (que decide cuánto espera el arranque rápido): el
+ * buffer puede seguir construyéndose en segundo plano para el siguiente
+ * espectador o para un seek.
+ */
+function remuxTimeoutMs(): number {
+  const seconds = Number(process.env.YT_REMUX_TIMEOUT_SECONDS ?? 240);
+  const valid =
+    Number.isFinite(seconds) && seconds > 0 ? Math.min(900, seconds) : 240;
+  return Math.max(bufferWaitMs(), valid * 1000);
+}
+
 function bufferedTotalBytes(): number {
   let total = 0;
   for (const entry of buffered.values()) total += entry.buffer.length;
   return total;
 }
 
-function touchBuffered(videoId: string): BufferedYoutube | null {
-  const entry = buffered.get(videoId);
+/** Clave RAM incluye códec: reintento no sirve buffer viejo. */
+function memKey(videoId: string, codec?: string | null): string {
+  return `${videoId}|${normalizeCodec(codec ?? "unknown")}`;
+}
+
+function touchBuffered(key: string): BufferedYoutube | null {
+  const entry = buffered.get(key);
   if (!entry) return null;
 
   if (entry.expiresAt <= Date.now()) {
-    buffered.delete(videoId);
+    buffered.delete(key);
     return null;
   }
 
   // Reinsertar mantiene el orden LRU del Map.
-  buffered.delete(videoId);
-  buffered.set(videoId, entry);
+  buffered.delete(key);
+  buffered.set(key, entry);
   return entry;
 }
 
@@ -789,17 +1093,18 @@ function remuxToFile(
 ): Promise<void> {
   return new Promise((resolve, reject) => {
     const base = localBase.replace(/\/+$/, "");
+    const codecQuery = `?codec=${encodeURIComponent(sources.requestedCodec ?? sources.codec ?? "unknown")}`;
     const args = [
       "-hide_banner",
       "-loglevel",
       "error",
       "-nostdin",
       "-i",
-      `${base}/yt-raw/${sources.videoId}/v`,
+      `${base}/yt-raw/${sources.videoId}/v${codecQuery}`,
     ];
 
     if (sources.audioUrl) {
-      args.push("-i", `${base}/yt-raw/${sources.videoId}/a`);
+      args.push("-i", `${base}/yt-raw/${sources.videoId}/a${codecQuery}`);
     }
 
     args.push("-map", "0:v:0");
@@ -858,7 +1163,7 @@ function remuxToFile(
           "El vídeo tarda demasiado en prepararse; se reproduce en streaming."
         )
       );
-    }, bufferWaitMs());
+    }, remuxTimeoutMs());
     timeout.unref?.();
 
     child.stdout?.on("data", (chunk) => {
@@ -898,6 +1203,53 @@ function remuxToFile(
   });
 }
 
+/** ffprobe si está disponible; si no, quien llama usa `vcodec` de yt-dlp. */
+export function ffprobePath(): string {
+  const configured = process.env.FFPROBE_PATH?.trim();
+  if (configured) return configured;
+
+  const ffmpeg = process.env.FFMPEG_PATH?.trim();
+  if (ffmpeg) {
+    const dir = path.dirname(ffmpeg);
+    const exe = process.platform === "win32" ? "ffprobe.exe" : "ffprobe";
+    const candidate = path.join(dir, exe);
+    if (exists(candidate)) return candidate;
+  }
+
+  return process.platform === "win32" ? "ffprobe.exe" : "ffprobe";
+}
+
+export function probeActualCodec(file: string): Promise<string> {
+  return new Promise((resolve) => {
+    try {
+      execFile(
+        ffprobePath(),
+        [
+          "-v",
+          "error",
+          "-select_streams",
+          "v:0",
+          "-show_entries",
+          "stream=codec_name",
+          "-of",
+          "default=noprint_wrappers=1:nokey=1",
+          file,
+        ],
+        { timeout: 5_000, windowsHide: true },
+        (err, stdout) => {
+          if (err) {
+            resolve("unknown");
+            return;
+          }
+          resolve(normalizeCodec(String(stdout).trim()));
+        }
+      );
+    } catch {
+      resolve("unknown");
+    }
+  });
+}
+
 /**
  * Remuxea el vídeo completo a un MP4 normal en memoria (sin caché en disco).
  * Devuelve `null` si el vídeo es demasiado grande para el límite configurado;
@@ -906,20 +1258,28 @@ function remuxToFile(
 export async function getBufferedYoutube(
   videoId: string,
   localBase: string,
-  onProgress?: (percent: number) => void
+  onProgress?: (percent: number) => void,
+  codecs?: readonly string[] | string
 ): Promise<BufferedYoutube | null> {
   if (!isValidYoutubeId(videoId)) {
     throw new Error("ID de YouTube no válido.");
   }
 
-  const cached = touchBuffered(videoId);
+  const ordered =
+    typeof codecs === "string"
+      ? orderedCodecList([codecs])
+      : orderedCodecList(codecs);
+  const requestedCodec = ordered[0] ?? "unknown";
+  const key = memKey(videoId, requestedCodec);
+
+  const cached = touchBuffered(key);
   if (cached) return cached;
 
-  const pending = bufferedInflight.get(videoId);
+  const pending = bufferedInflight.get(key);
   if (pending) return pending;
 
   const promise = (async (): Promise<BufferedYoutube | null> => {
-    const sources = await resolveStreamSources(videoId);
+    const sources = await resolveStreamSources(videoId, ordered);
 
     const maxBytes = bufferMaxBytes();
     const declared = sources.videoSize + sources.audioSize;
@@ -937,6 +1297,8 @@ export async function getBufferedYoutube(
       evictBuffered(size);
       if (bufferedTotalBytes() + size > bufferTotalBytes()) return null;
 
+      // Códec real: ffprobe si está disponible; si no, `vcodec` de yt-dlp.
+      const actual = await probeActualCodec(output);
       const entry: BufferedYoutube = {
         videoId,
         buffer: fs.readFileSync(output),
@@ -944,16 +1306,19 @@ export async function getBufferedYoutube(
         durationMs: sources.durationMs,
         createdAt: Date.now(),
         expiresAt: Date.now() + bufferTtlMs(),
+        codec: actual !== "unknown" ? actual : sources.codec,
+        requestedCodec,
+        audioCodec: sources.audioCodec,
       };
 
-      buffered.set(videoId, entry);
+      buffered.set(key, entry);
       return entry;
     } finally {
       removeDirSoon(dir);
     }
-  })().finally(() => bufferedInflight.delete(videoId));
+  })().finally(() => bufferedInflight.delete(key));
 
-  bufferedInflight.set(videoId, promise);
+  bufferedInflight.set(key, promise);
   return promise;
 }
 

@@ -78,6 +78,7 @@
         <div id="tabs" class="tabs" role="tablist" aria-label="Sección">
           <button id="tab-anime" class="tab active" type="button" role="tab" aria-selected="true" aria-controls="anime-pane">Anime</button>
           <button id="tab-video" class="tab" type="button" role="tab" aria-selected="false" aria-controls="video-pane">Vídeo</button>
+          <button id="tab-web" class="tab" type="button" role="tab" aria-selected="false" aria-controls="web-pane">Web</button>
         </div>
 
         <div id="anime-pane" class="anime-pane" role="tabpanel">
@@ -119,6 +120,49 @@
             edad o con DRM no se pueden reproducir.
           </p>
           <p id="video-error" class="video-error" role="alert"></p>
+        </div>
+
+        <div id="web-pane" class="web-pane hidden" role="tabpanel">
+          <div class="web-bar">
+            <button id="web-back" class="web-nav" type="button" title="Atrás" aria-label="Atrás">◀</button>
+            <button id="web-forward" class="web-nav" type="button" title="Adelante" aria-label="Adelante">▶</button>
+            <button id="web-reload" class="web-nav" type="button" title="Recargar" aria-label="Recargar">⟳</button>
+            <input
+              id="web-url"
+              class="web-url"
+              type="url"
+              inputmode="url"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="Escribe una dirección, p. ej. crunchyroll.com"
+              aria-label="Dirección"
+            />
+            <button id="web-go" class="web-nav" type="button" title="Ir" aria-label="Ir">➜</button>
+            <button id="web-external" class="web-nav" type="button" title="Abrir en el navegador" aria-label="Abrir fuera">⧉</button>
+          </div>
+
+          <div class="web-help">
+            <span>Si la página sale en blanco, el sitio no permite incrustarse.</span>
+            <button id="web-help-external" class="pill" type="button">Abrir en navegador</button>
+            <button id="web-help-share" class="pill" type="button">Compartir pantalla</button>
+          </div>
+          <div id="web-share-tip" class="web-share-tip hidden">
+            En Discord: <b>Compartir pantalla</b> → elige la ventana del navegador → activa <b>Compartir audio</b>.
+          </div>
+
+          <div class="web-viewport">
+            <iframe
+              id="web-frame"
+              class="web-frame"
+              title="Navegador de la Actividad"
+              allow="autoplay; encrypted-media; fullscreen; picture-in-picture"
+              referrerpolicy="strict-origin-when-cross-origin"
+            ></iframe>
+            <div id="web-empty" class="web-empty">
+              <p>Navegador de la Actividad</p>
+              <p class="web-empty-sub">Escribe una dirección arriba. Los sitios con DRM (p. ej. Crunchyroll) no se pueden incrustar: usa «Abrir en navegador» o «Compartir pantalla».</p>
+            </div>
+          </div>
         </div>
 
         <p class="hint">Esperando la canción especial…</p>

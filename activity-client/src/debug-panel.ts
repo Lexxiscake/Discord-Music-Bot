@@ -17,6 +17,12 @@ export interface DebugSnapshot {
   youtubeMode: string;
   /** "local" | "direct" | "youtube" | null. */
   sourceType: string | null;
+  /** Códec que el servidor dice haber enviado (`av01`/`vp09`/`avc1`/...). */
+  codec?: string | null;
+  /** MP4 en RAM disponible para clientes nuevos (streaming). */
+  memSrc?: string | null;
+  /** El cliente está reproduciendo el MP4 en RAM en vez del flujo. */
+  usingMem?: boolean;
 }
 
 export interface InitDebugPanelOptions {
@@ -472,6 +478,9 @@ function render(): void {
     <div><b>playerMode</b>: ${escapeHtml(snap.playerMode)}</div>
     <div><b>youtubeMode</b>: ${escapeHtml(snap.youtubeMode)}</div>
     <div><b>sourceType</b>: ${escapeHtml(snap.sourceType ?? "null")}</div>
+    <div><b>server codec</b>: ${escapeHtml(snap.codec ?? "null")}</div>
+    <div><b>server memSrc</b>: ${escapeHtml(snap.memSrc ?? "null")}</div>
+    <div><b>client usingMem</b>: ${String(Boolean(snap.usingMem))}</div>
 
     <div><b>videoEl.currentSrc</b>: ${escapeHtml(videoEl.currentSrc || "")}</div>
     <div><b>videoEl.src</b>: ${escapeHtml(videoEl.src || "")}</div>

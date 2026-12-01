@@ -17,7 +17,10 @@ import { getEpisode, publicLibrary, scanLibrary } from "./media";
 import {
   getBufferedYoutube,
   isValidYoutubeId,
+  normalizeCodec,
   prepareYoutube,
+  preferredCodecs,
+  probeActualCodec,
   resolveStreamSources,
   spawnStreamProcess,
   youtubeFile,
@@ -62,6 +65,16 @@ interface VideoState {
   stream?: boolean;
   /** Sube en cada seek para que los clientes recarguen el stream en la posición. */
   seekSeq?: number;
+  /** Códec real que el servidor dice haber enviado (`av01`/`vp09`/`avc1`/...). */
+  codec?: string;
+  /** Códec pedido (`av01`/`vp09`/`avc1`). */
+  requestedCodec?: string;
+  /**
+   * YouTube streaming: URL del MP4 en RAM cuando el buffer de fondo ya está
+   * listo. Los clientes que entran después la usan (Range/seek instantáneos)
+   * sin cortar a quien ya está viendo el flujo.
+   */
+  memSrc?: string;
 }
 
 interface ClientMessage {
@@ -76,6 +89,10 @@ interface ClientMessage {
   videoId?: string;
   /** YouTube: "stream" (por defecto, sin disco) o "download" (se guarda). */
   playMode?: "stream" | "download";
+  /** videoCodecFailed: códec que falló (`av01`/`vp09`/`avc1`/...). */
+  codec?: string;
+  /** videoCodecFailed: ruta actual (`mem`|`stream`|`download`). */
+  route?: "mem" | "stream" | "download";
 }
 
 const DEFAULT_PORT = 3000;
@@ -86,6 +103,110 @@ const clients = new Map<string, Set<WebSocket>>();
 const gifStates = new Map<string, ActivityShowPayload>();
 const videoStates = new Map<string, VideoState>();
 const youtubeSubs = new Map<string, () => void>();
+
+// Fallback de códec por guild (memoria; TTL 30 min).
+const CODEC_TTL_MS = 30 * 60_000;
+const NO_CODEC_TEXT =
+  "Este video no se puede reproducir en tu Discord. Usa 'Abrir en YouTube'.";
+const guildCodecFailures = new Map<string, Map<string, number>>();
+const guildSuccessfulCodec = new Map<string, { codec: string; expiresAt: number }>();
+
+function guildKey(guildId: string): string {
+  return guildId || "unknown";
+}
+
+function markGuildCodecFailed(guildId: string, codec: string): void {
+  const g = guildKey(guildId);
+  let map = guildCodecFailures.get(g);
+  if (!map) {
+    map = new Map<string, number>();
+    guildCodecFailures.set(g, map);
+  }
+  map.set(normalizeCodec(codec), Date.now() + CODEC_TTL_MS);
+}
+
+function isGuildCodecFailed(guildId: string, codec: string): boolean {
+  const g = guildKey(guildId);
+  const map = guildCodecFailures.get(g);
+  if (!map) return false;
+
+  const until = map.get(normalizeCodec(codec));
+  if (until === undefined) return false;
+  if (until <= Date.now()) {
+    map.delete(normalizeCodec(codec));
+    if (map.size === 0) guildCodecFailures.delete(g);
+    return false;
+  }
+  return true;
+}
+
+function markGuildCodecSuccess(guildId: string, codec: string): void {
+  const normalized = normalizeCodec(codec);
+  if (normalized === "unknown") return;
+
+  guildSuccessfulCodec.set(guildKey(guildId), {
+    codec: normalized,
+    expiresAt: Date.now() + CODEC_TTL_MS,
+  });
+}
+
+function guildSuccessful(guildId: string): string | null {
+  const entry = guildSuccessfulCodec.get(guildKey(guildId));
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) {
+    guildSuccessfulCodec.delete(guildKey(guildId));
+    return null;
+  }
+  return entry.codec;
+}
+
+/** Códecs base `YT_PREFERRED_CODECS` + éxito por guild - fallidos por guild. */
+function orderedCodecsForGuild(guildId: string): string[] {
+  const base = preferredCodecs();
+  const successful = guildSuccessful(guildId);
+  const ordered: string[] = [];
+
+  // Último códec que funcionó para este guild primero.
+  if (successful && !isGuildCodecFailed(guildId, successful)) ordered.push(successful);
+
+  for (const codec of base) {
+    if (isGuildCodecFailed(guildId, codec)) continue;
+    if (!ordered.includes(codec)) ordered.push(codec);
+  }
+
+  // Nunca vacío: si todos fallaron, ordenar base y `videoCodecFailed` decide.
+  return ordered.length > 0 ? ordered : [...base];
+}
+
+/** `videoCodecFailed`: si no quedan códecs, `videoError` + botón YouTube. */
+export const NO_CODEC_VIDEO_ERROR_TEXT = NO_CODEC_TEXT;
+
+/** Una línea por intento (bot.log). */
+function logCodecAttempt(opts: {
+  guildId: string;
+  videoId: string;
+  requestedCodec: string;
+  actualCodec: string;
+  route: "mem" | "stream" | "download";
+  result: "ok" | "failed";
+}): void {
+  console.log(
+    "[Activity] codecAttempt",
+    JSON.stringify({
+      at: new Date().toISOString(),
+      guildId: opts.guildId,
+      videoId: opts.videoId,
+      codecPedido: opts.requestedCodec,
+      codecReal: opts.actualCodec,
+      route: opts.route,
+      result: opts.result,
+    })
+  );
+}
+
+function youtubeExternalUrl(videoId: string): string {
+  return `https://www.youtube.com/watch?v=${videoId}`;
+}
 
 let started = false;
 let httpServer: http.Server | null = null;
@@ -142,6 +263,10 @@ function serializeVideo(state: VideoState) {
     externalUrl: state.externalUrl ?? null,
     stream: state.stream ?? false,
     seekSeq: state.seekSeq ?? 0,
+    /** Códec que el servidor dice haber enviado (para Debug). */
+    codec: state.codec ?? null,
+    requestedCodec: state.requestedCodec ?? null,
+    memSrc: state.memSrc ?? null,
     serverNow: now,
   };
 }
@@ -279,6 +404,15 @@ function onYoutubeJob(guildId: string, videoId: string, job: YoutubeJob): void {
     videoStates.delete(guildId);
     detachYoutube(guildId);
     console.warn(`[Activity] YouTube falló en guild ${guildId}: ${job.error}`);
+    // Part 8: resultado fallido; `videoCodecFailed` puede iniciar retry.
+    logCodecAttempt({
+      guildId,
+      videoId,
+      requestedCodec: job.requestedCodec ?? "unknown",
+      actualCodec: job.codec || "unknown",
+      route: "download",
+      result: "failed",
+    });
     broadcast(guildId, {
       type: "videoError",
       message: job.error || "No se pudo preparar el vídeo de YouTube.",
@@ -294,6 +428,21 @@ function onYoutubeJob(guildId: string, videoId: string, job: YoutubeJob): void {
     state.startedAt = Date.now();
     if (job.title) state.episodeTitle = job.title;
     if (job.durationMs) state.durationMs = job.durationMs;
+
+    state.codec = job.codec || state.codec || "unknown";
+    state.requestedCodec = job.requestedCodec ?? state.requestedCodec;
+    state.src = `/yt/${videoId}?codec=${encodeURIComponent(state.codec)}`;
+
+    // Part 8: hora, videoId, códec pedido, códec real, ruta, resultado.
+    logCodecAttempt({
+      guildId,
+      videoId,
+      requestedCodec: job.requestedCodec ?? state.requestedCodec ?? "unknown",
+      actualCodec: state.codec,
+      route: "download",
+      result: "ok",
+    });
+    markGuildCodecSuccess(guildId, state.codec);
 
     console.log(
       `[Activity] YouTube listo en guild ${guildId}: ${state.episodeTitle}`
@@ -321,17 +470,18 @@ function onYoutubeJob(guildId: string, videoId: string, job: YoutubeJob): void {
   }
 }
 
-function attachYoutube(guildId: string, videoId: string): void {
+function attachYoutube(guildId: string, videoId: string, codecs?: readonly string[]): void {
   detachYoutube(guildId);
 
   try {
+    const ordered = codecs ?? orderedCodecsForGuild(guildId);
     const { unsubscribe } = prepareYoutube(videoId, (job) => {
       try {
         onYoutubeJob(guildId, videoId, job);
       } catch (err) {
         console.warn(`[Activity] Error actualizando YouTube (guild ${guildId}):`, err);
       }
-    });
+    }, ordered);
     youtubeSubs.set(guildId, unsubscribe);
   } catch (err) {
     videoStates.delete(guildId);
@@ -347,55 +497,115 @@ function attachYoutube(guildId: string, videoId: string): void {
 // ─────────────────────────────────────────────
 
 /**
+ * Margen máximo (ms) que esperamos al buffer en RAM antes de arrancar por
+ * streaming. `YT_FAST_START_SECONDS` (default 4). Mantiene el arranque rápido
+ * sin renunciar a que el buffer se siga construyendo en segundo plano.
+ */
+function fastStartWaitMs(): number {
+  const seconds = Number(process.env.YT_FAST_START_SECONDS ?? 4);
+  const valid =
+    Number.isFinite(seconds) && seconds > 0 ? Math.min(30, seconds) : 4;
+  return Math.max(1, valid) * 1000;
+}
+
+/**
  * Modo Rápido: resuelve las fuentes y, si el vídeo cabe en el límite, lo
  * sirve desde RAM con /yt-mem (MP4 normal, duración y Range conocidos). Si no
  * cabe o el remux falla, cae al streaming fragmentado /yt-stream de siempre.
  */
-async function startYoutubeFast(guildId: string, videoId: string): Promise<void> {
+async function startYoutubeFast(
+  guildId: string,
+  videoId: string,
+  codecs?: readonly string[]
+): Promise<void> {
   try {
-    const sources = await resolveStreamSources(videoId);
+    const ordered = codecs ?? orderedCodecsForGuild(guildId);
+    const requestedCodec = ordered[0] ?? preferredCodecs()[0] ?? "av01";
 
     const preparingState = videoStates.get(guildId);
     if (!preparingState || preparingState.episodeId !== videoId) return;
 
-    if (sources.title) preparingState.episodeTitle = sources.title;
-    if (sources.durationMs > 0) preparingState.durationMs = sources.durationMs;
+    // Fuentes y buffer arrancan en paralelo. No esperamos a yt-dlp para
+    // decidir la ruta: el título/duración/códec llegan después y solo
+    // actualizan el estado (no bloquean el primer fotograma).
+    const sourcesPromise = resolveStreamSources(videoId, ordered);
+    sourcesPromise.catch(() => {});
 
     let bufferedVideo: Awaited<ReturnType<typeof getBufferedYoutube>> = null;
 
-    // Debug temporal; NO cambia la lógica de reproducción.
+    // Arranque rápido: no bloqueamos la reproducción esperando a que se
+    // descargue el MP4 completo. Damos un margen corto; si no está listo,
+    // empezamos por streaming y el remux sigue en segundo plano.
     const bufferStartedAt = Date.now();
     let bufferError: string | null = null;
-    let bufferReturnedNull = false;
 
-    try {
-      bufferedVideo = await getBufferedYoutube(
-        videoId,
-        localBaseUrl,
-        (percent) => {
-          const current = videoStates.get(guildId);
-          if (!current || current.episodeId !== videoId || !current.preparing) {
-            return;
-          }
-          current.progress = Math.max(0, Math.min(99, Math.round(percent)));
-          broadcast(guildId, serializeVideo(current));
+    const bufferPromise = getBufferedYoutube(
+      videoId,
+      localBaseUrl,
+      (percent) => {
+        const current = videoStates.get(guildId);
+        if (!current || current.episodeId !== videoId || !current.preparing) {
+          return;
         }
-      );
-      bufferReturnedNull = bufferedVideo === null;
-    } catch (err) {
-      bufferError = (err as Error).message || "unknown_buffer_error";
-      console.warn(
-        `[Activity] Buffer en RAM falló (${videoId}); se usa streaming:`,
-        (err as Error).message
-      );
+        current.progress = Math.max(0, Math.min(99, Math.round(percent)));
+        broadcast(guildId, serializeVideo(current));
+      },
+      ordered
+    );
+
+    // Si gana el timeout, este rechazo no debe quedar sin manejar.
+    bufferPromise.catch(() => {});
+
+    const waitMs = fastStartWaitMs();
+    let timedOut = false;
+    const winner = await Promise.race([
+      bufferPromise
+        .then((value) => ({ value }))
+        .catch((err) => {
+          bufferError = (err as Error).message || "unknown_buffer_error";
+          console.warn(
+            `[Activity] Buffer en RAM falló (${videoId}); se usa streaming:`,
+            (err as Error).message
+          );
+          return { value: null as BufferedYoutube | null };
+        }),
+      new Promise<{ value: BufferedYoutube | null }>((resolve) => {
+        const timer = setTimeout(() => {
+          timedOut = true;
+          resolve({ value: null });
+        }, waitMs);
+        timer.unref?.();
+      }),
+    ]);
+
+    bufferedVideo = winner.value;
+
+    // Streaming elegido: cuando el buffer termine, se publica `memSrc` para
+    // que los clientes que entren después usen el MP4 en RAM (Range/seek
+    // instantáneos) sin interrumpir a quien ya está viendo el flujo.
+    if (!bufferedVideo) {
+      bufferPromise
+        .then((value) => {
+          if (!value) return;
+          const current = videoStates.get(guildId);
+          if (!current || current.episodeId !== videoId) return;
+          current.memSrc = `/yt-mem/${videoId}?codec=${encodeURIComponent(
+            requestedCodec
+          )}`;
+          if (current.stream) broadcast(guildId, serializeVideo(current));
+        })
+        .catch(() => {});
     }
 
     // Debug temporal; una sola línea. NO cambia la ruta ni el resto.
     const bufferMs = Date.now() - bufferStartedAt;
-    const route = bufferedVideo ? "mem" : "stream";
+    const bufferRoute = bufferedVideo ? "mem" : "stream";
     const fallbackReason = bufferedVideo
       ? null
-      : bufferError ?? (bufferReturnedNull ? "getBufferedYoutube_returned_null" : "getBufferedYoutube_returned_null");
+      : bufferError ??
+        (timedOut
+          ? `fast_start_timeout_${waitMs}ms`
+          : "getBufferedYoutube_returned_null");
 
     console.log(
       "[Activity] startYoutubeFast",
@@ -403,7 +613,7 @@ async function startYoutubeFast(guildId: string, videoId: string): Promise<void>
         at: new Date().toISOString(),
         videoId,
         guildId,
-        route,
+        route: bufferRoute,
         fallbackReason,
         bufferMs,
       })
@@ -412,15 +622,17 @@ async function startYoutubeFast(guildId: string, videoId: string): Promise<void>
     const current = videoStates.get(guildId);
     if (!current || current.episodeId !== videoId) return;
 
+    const actualCodec = bufferedVideo?.codec ?? requestedCodec;
+
     if (bufferedVideo) {
-      current.src = `/yt-mem/${videoId}`;
+      current.src = `/yt-mem/${videoId}?codec=${encodeURIComponent(requestedCodec)}`;
       current.stream = false;
       current.preparing = false;
       current.progress = 100;
       current.durationMs = bufferedVideo.durationMs || current.durationMs;
       current.episodeTitle = bufferedVideo.title || current.episodeTitle;
     } else {
-      current.src = `/yt-stream/${videoId}?t=0`;
+      current.src = `/yt-stream/${videoId}?t=0&codec=${encodeURIComponent(requestedCodec)}`;
       current.stream = true;
       current.seekSeq = 0;
       current.preparing = false;
@@ -428,9 +640,69 @@ async function startYoutubeFast(guildId: string, videoId: string): Promise<void>
       current.preparingLabel = undefined;
     }
 
+    current.codec = actualCodec;
+    current.requestedCodec = requestedCodec;
+
     // Empieza desde cero cuando el vídeo ya se puede abrir.
     current.positionMs = 0;
     current.startedAt = Date.now();
+
+    // Part 8: una línea por intento. En streaming el códec real lo confirma
+    // yt-dlp un poco después; cuando llega se actualiza el estado.
+    if (bufferedVideo) {
+      logCodecAttempt({
+        guildId,
+        videoId,
+        requestedCodec,
+        actualCodec: bufferedVideo.codec,
+        route: "mem",
+        result: "ok",
+      });
+      markGuildCodecSuccess(guildId, bufferedVideo.codec);
+    } else {
+      sourcesPromise
+        .then((sources) => {
+          const latest = videoStates.get(guildId);
+          if (latest && latest.episodeId === videoId) {
+            if (sources.title) latest.episodeTitle = sources.title;
+            if (sources.durationMs > 0) latest.durationMs = sources.durationMs;
+            if (sources.codec && sources.codec !== "unknown") {
+              latest.codec = sources.codec;
+            }
+            if (latest.stream) broadcast(guildId, serializeVideo(latest));
+          }
+
+          const codec = sources.codec || requestedCodec;
+          logCodecAttempt({
+            guildId,
+            videoId,
+            requestedCodec,
+            actualCodec: codec,
+            route: "stream",
+            result: "ok",
+          });
+          markGuildCodecSuccess(guildId, codec);
+        })
+        .catch((err) => {
+          // Fallo transitorio de yt-dlp (p. ej. límite temporal de YouTube):
+          // NO se mata el estado. `/yt-stream` vuelve a resolver por su cuenta
+          // y puede recuperarse; el cliente reintenta el flujo si hace falta.
+          console.warn(
+            `[Activity] Fuentes de YouTube no disponibles (${videoId}); ` +
+              `el flujo reintentará:`,
+            (err as Error).message
+          );
+          logCodecAttempt({
+            guildId,
+            videoId,
+            requestedCodec,
+            actualCodec: requestedCodec,
+            route: "stream",
+            result: "failed",
+          });
+        });
+    }
+
     broadcast(guildId, serializeVideo(current));
 
     console.log(
@@ -455,6 +727,98 @@ async function startYoutubeFast(guildId: string, videoId: string): Promise<void>
 
 function handleVideoMessage(guildId: string, ws: WebSocket, message: ClientMessage): void {
   const type = message.type;
+
+  // ── Fallback de códec: no reintenta el mismo archivo; prueba siguiente. ──
+  if (type === "videoCodecFailed") {
+    const current = videoStates.get(guildId);
+    const videoId = String(message.videoId ?? current?.episodeId ?? "");
+    const failedCodec = normalizeCodec(
+      message.codec ?? current?.codec ?? current?.requestedCodec ?? "unknown"
+    );
+
+    // Solo YouTube. El anime `/media` no pasa por aquí ni se altera.
+    if (!current || current.sourceType !== "youtube" || !isValidYoutubeId(videoId)) {
+      return;
+    }
+
+    const route =
+      message.route ??
+      (current.stream
+        ? "stream"
+        : current.src.startsWith("/yt/")
+          ? "download"
+          : "mem");
+    const requestedCodec = current.requestedCodec ?? current.codec ?? failedCodec;
+
+    // Part 8: `failed`.
+    logCodecAttempt({
+      guildId,
+      videoId,
+      requestedCodec,
+      actualCodec: failedCodec,
+      route,
+      result: "failed",
+    });
+
+    // Marca este códec como fallido para este guild, TTL 30 min.
+    markGuildCodecFailed(guildId, failedCodec);
+
+    const ordered = orderedCodecsForGuild(guildId);
+    const nextCodec = ordered.find(
+      (codec) =>
+        codec !== failedCodec &&
+        !isGuildCodecFailed(guildId, codec)
+    );
+
+    if (!nextCodec) {
+      // Si ya no quedan códecs: `videoError` + "Abrir en YouTube".
+      videoStates.delete(guildId);
+      detachYoutube(guildId);
+      broadcast(guildId, {
+        type: "videoError",
+        message: NO_CODEC_TEXT,
+        externalUrl: current.externalUrl ?? youtubeExternalUrl(videoId),
+      });
+      return;
+    }
+
+    const externalUrl = current.externalUrl ?? youtubeExternalUrl(videoId);
+
+    // `preparing` no cambia la lógica de reproducción; permite retry visible.
+    current.preparing = true;
+    current.progress = 0;
+    current.preparingLabel = `Probando códec ${nextCodec}…`;
+    current.codec = nextCodec;
+    current.requestedCodec = nextCodec;
+    current.src = "";
+    current.memSrc = undefined;
+    current.positionMs = 0;
+    current.startedAt = Date.now();
+    broadcast(guildId, serializeVideo(current));
+
+    if (route === "download") {
+      // `/yt` (Calidad): misma ruta, siguiente códec, clave de caché distinta.
+      const nextOrdered = [
+        nextCodec,
+        ...ordered.filter((c) => c !== nextCodec && !isGuildCodecFailed(guildId, c)),
+      ];
+
+      current.src = `/yt/${videoId}`;
+      current.stream = false;
+      current.externalUrl = externalUrl;
+      detachYoutube(guildId);
+      attachYoutube(guildId, videoId, nextOrdered);
+      return;
+    }
+
+    // `/yt-mem` + `/yt-stream` (Rápido): `startYoutubeFast`, siguiente códec.
+    const nextOrdered = [
+      nextCodec,
+      ...ordered.filter((c) => c !== nextCodec && !isGuildCodecFailed(guildId, c)),
+    ];
+    void startYoutubeFast(guildId, videoId, nextOrdered);
+    return;
+  }
 
   if (type === "videoPlay") {
     const sourceType = message.sourceType ?? "local";
@@ -791,7 +1155,9 @@ export function startActivityServer(): void {
         return;
       }
 
-      const file = youtubeFile(videoId);
+      // `codec` forma parte de la clave; no se sirve archivo viejo.
+      const codecParam = typeof req.query.codec === "string" ? req.query.codec : undefined;
+      const file = youtubeFile(videoId, codecParam);
       if (!file) {
         res.status(425).json({ error: "preparing" });
         return;
@@ -827,9 +1193,16 @@ export function startActivityServer(): void {
         return;
       }
 
+      // `codec` forma parte de la clave; no se sirve buffer de otro códec.
+      const codecParam = typeof req.query.codec === "string" ? req.query.codec : undefined;
       let buffered: BufferedYoutube | null;
       try {
-        buffered = await getBufferedYoutube(videoId, `http://127.0.0.1:${port}`);
+        buffered = await getBufferedYoutube(
+          videoId,
+          `http://127.0.0.1:${port}`,
+          undefined,
+          codecParam
+        );
       } catch (err) {
         if (!res.headersSent) {
           res.status(502).json({
@@ -848,10 +1221,21 @@ export function startActivityServer(): void {
 
       const size = buffered.buffer.length;
       const range = parseByteRange(String(req.headers.range ?? "").trim(), size);
+      const etag = `"${videoId}-${buffered.requestedCodec ?? buffered.codec}-${size}"`;
 
+      res.socket?.setNoDelay(true);
       res.setHeader("Content-Type", "video/mp4");
       res.setHeader("Accept-Ranges", "bytes");
-      res.setHeader("Cache-Control", "private, max-age=0, no-cache");
+      res.setHeader("ETag", etag);
+      // Cacheable mientras el buffer viva: repeticiones y varios usuarios
+      // evitan volver a pedir el mismo MP4 al servidor.
+      res.setHeader("Cache-Control", "private, max-age=3600, immutable");
+
+      if (!range && String(req.headers["if-none-match"] ?? "") === etag) {
+        res.status(304);
+        res.end();
+        return;
+      }
 
       if (range === "invalid") {
         res.status(416);
@@ -894,7 +1278,10 @@ export function startActivityServer(): void {
 
       let sources;
       try {
-        sources = await resolveStreamSources(videoId);
+        sources = await resolveStreamSources(
+          videoId,
+          typeof req.query.codec === "string" ? req.query.codec : undefined
+        );
       } catch (err) {
         if (!res.headersSent) {
           res.status(502).json({ error: "source_failed", message: (err as Error).message });
@@ -983,10 +1370,11 @@ export function startActivityServer(): void {
 
       const start = Number(req.query.t ?? 0);
       const startSeconds = Number.isFinite(start) && start > 0 ? start : 0;
+      const codecParam = typeof req.query.codec === "string" ? req.query.codec : undefined;
 
       let sources;
       try {
-        sources = await resolveStreamSources(videoId);
+        sources = await resolveStreamSources(videoId, codecParam);
       } catch (err) {
         res.status(502).json({
           error: "source_failed",
@@ -1032,6 +1420,7 @@ export function startActivityServer(): void {
         started = true;
         sent = chunk.length;
 
+        res.socket?.setNoDelay(true);
         res.status(200);
         res.setHeader("Content-Type", "video/mp4");
         // Es un flujo en vivo, no un MP4 con longitudes: que el navegador no
@@ -1066,6 +1455,14 @@ export function startActivityServer(): void {
           console.warn(
             `[Activity] /yt-stream ${videoId} sin datos (code=${code}, t=${startSeconds}): ${stderr.slice(-400)}`
           );
+          logCodecAttempt({
+            guildId: "unknown",
+            videoId,
+            requestedCodec: sources.requestedCodec ?? sources.codec,
+            actualCodec: sources.codec,
+            route: "stream",
+            result: "failed",
+          });
           if (!res.headersSent) {
             res.status(502).json({ error: "ffmpeg_failed" });
           } else {
@@ -1077,6 +1474,14 @@ export function startActivityServer(): void {
         console.log(
           `[Activity] /yt-stream ${videoId} fin (code=${code}, bytes=${sent}, t=${startSeconds})`
         );
+        logCodecAttempt({
+          guildId: "unknown",
+          videoId,
+          requestedCodec: sources.requestedCodec ?? sources.codec,
+          actualCodec: sources.codec,
+          route: "stream",
+          result: code === 0 ? "ok" : "failed",
+        });
         try { if (!res.writableEnded) res.end(); } catch { /* ignorar */ }
       });
     });
@@ -1116,6 +1521,10 @@ export function startActivityServer(): void {
     });
 
     const server = http.createServer(app);
+    // Mantener viva la conexión entre peticiones de vídeo (Discord/Electron
+    // reutiliza la conexión) y evitar el timeout por defecto de 5 s.
+    server.keepAliveTimeout = 65_000;
+    server.headersTimeout = 66_000;
     const wss = new WebSocketServer({ server, path: "/ws" });
 
     wss.on("connection", (ws, req) => {
@@ -1218,15 +1627,19 @@ export function startActivityServer(): void {
     }, 30_000);
     heartbeat.unref?.();
 
-    // Re-sincroniza la posición cada 10 s para corregir deriva entre clientes.
-    // En streaming no se hace: recargar el flujo cada 10 s cortaría el vídeo.
+    // Re-sincroniza la posición cada 5 s para corregir deriva entre clientes.
+    // En streaming puro no se hace: recargar el flujo cada pocos segundos
+    // cortaría el vídeo. Pero si ya hay MP4 en RAM (`memSrc`), los clientes
+    // que lo usan sí se sincronizan (ajustan con playbackRate/seek); los que
+    // siguen viendo el flujo ignoran el mensaje sin recargar.
     videoSync = setInterval(() => {
       for (const [guildId, state] of videoStates) {
-        if (state.paused || state.stream) continue;
+        if (state.paused) continue;
+        if (state.stream && !state.memSrc) continue;
         if ((clients.get(guildId)?.size ?? 0) === 0) continue;
         broadcast(guildId, serializeVideo(state));
       }
-    }, 10_000);
+    }, 5_000);
     videoSync.unref?.();
 
     server.on("error", (err: NodeJS.ErrnoException) => {
