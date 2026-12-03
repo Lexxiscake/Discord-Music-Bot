@@ -77,6 +77,22 @@ export interface StreamSources {
   codec: string;
   /** Códec real de audio reportado por yt-dlp (`acodec`). */
   audioCodec?: string;
+  /** Cabeceras que YouTube exige para descargar estos formatos. */
+  headers?: Record<string, string>;
+}
+
+/** Cabeceras por defecto si yt-dlp no las entrega (formato antiguo). */
+export const YOUTUBE_DEFAULT_HEADERS: Record<string, string> = {
+  "User-Agent":
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+    "(KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36",
+  Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+  "Accept-Language": "en-us,en;q=0.5",
+};
+
+/** `true` si la URL es un manifiesto HLS: no se puede tratar como MP4. */
+export function isManifestUrl(url: string): boolean {
+  return /\/api\/manifest\/|\.m3u8(\?|$)/i.test(url);
 }
 
 /** Códecs soportados en `YT_PREFERRED_CODECS`. */
@@ -195,6 +211,65 @@ function ytDlpPath(): string {
   return ytdlpValue;
 }
 
+let cookieArgsValue: string[] | null = null;
+
+/**
+ * Cookies para yt-dlp. YouTube a veces exige sesión ("Sign in to confirm
+ * you're not a bot"), sobre todo tras muchas peticiones desde una IP. Orden:
+ *   1. YT_COOKIES_FILE / YTDLP_COOKIES_FILE → `--cookies <archivo>`
+ *   2. `cookies.txt` en la raíz del proyecto o en `~/lavalink-server`
+ *   3. YT_COOKIES_FROM_BROWSER → `--cookies-from-browser <navegador>`
+ * Si no hay nada configurado, no se añade nada (comportamiento actual).
+ */
+function cookieArgs(): string[] {
+  if (cookieArgsValue) return cookieArgsValue;
+
+  const files = [
+    process.env.YT_COOKIES_FILE?.trim(),
+    process.env.YTDLP_COOKIES_FILE?.trim(),
+    path.join(process.cwd(), "youtube-cache", "cookies.txt"),
+    path.join(process.cwd(), "cookies.txt"),
+    path.join(os.homedir(), "lavalink-server", "cookies.txt"),
+  ].filter((value): value is string => Boolean(value));
+
+  for (const file of files) {
+    if (exists(file)) {
+      cookieArgsValue = ["--cookies", file];
+      return cookieArgsValue;
+    }
+  }
+
+  const browser = process.env.YT_COOKIES_FROM_BROWSER?.trim();
+  if (browser) {
+    cookieArgsValue = ["--cookies-from-browser", browser];
+    return cookieArgsValue;
+  }
+
+  return [];
+}
+
+let jsRuntimeArgsValue: string[] | null = null;
+
+/**
+ * YouTube exige resolver un desafío de JavaScript ("n challenge") para
+ * entregar los formatos de vídeo. Sin un runtime de JS, yt-dlp solo devuelve
+ * storyboards (imágenes) y ninguna URL reproducible. El bot ya corre con
+ * Node, así que se usa por defecto. Configurable con YT_JS_RUNTIME
+ * ("node", "deno", "bun"...) o "none" para desactivarlo.
+ */
+function jsRuntimeArgs(): string[] {
+  if (jsRuntimeArgsValue) return jsRuntimeArgsValue;
+
+  const configured = process.env.YT_JS_RUNTIME?.trim();
+  if (configured?.toLowerCase() === "none") {
+    jsRuntimeArgsValue = [];
+    return jsRuntimeArgsValue;
+  }
+
+  jsRuntimeArgsValue = ["--js-runtimes", configured || "node"];
+  return jsRuntimeArgsValue;
+}
+
 function maxHeight(): number {
   const value = Number(process.env.YT_MAX_HEIGHT || 720);
   if (!Number.isFinite(value)) return 720;
@@ -205,20 +280,24 @@ export function ffmpegPath(): string {
   return process.env.FFMPEG_PATH?.trim() || "ffmpeg";
 }
 
-function formatSelector(codecs?: readonly string[]): string {
+function formatSelector(codecs?: readonly string[], streaming = false): string {
   const height = maxHeight();
   // Lista ordenada de códecs de vídeo; audio siempre prioriza mp4a/AAC.
   // `YT_PREFERRED_CODECS`, default `av01,vp09,avc1`. Se conserva `-c copy`.
   const preferred = orderedCodecList(codecs);
+  // En streaming necesitamos URLs de medios directas (https). Los formatos
+  // `m3u8_native` devuelven un manifiesto HLS y el proxy solo reenvía bytes,
+  // así que se excluyen aquí. La descarga (`Calidad`) no los necesita.
+  const direct = streaming ? "[protocol=https]" : "";
   const ordered = preferred.map(
     (codec) =>
-      `bv*[height<=${height}][vcodec^=${codec}]+ba[acodec^=mp4a]`
+      `bv*[height<=${height}][vcodec^=${codec}]${direct}+ba[acodec^=mp4a]${direct}`
   );
 
   return [
     ...ordered,
     // Respaldo final: selectores actuales SIN filtro de códec.
-    `bv*[height<=${height}]+ba`,
+    `bv*[height<=${height}]${direct}+ba${direct}`,
     `b[ext=mp4]`,
     `b`,
   ].join("/");
@@ -265,12 +344,14 @@ function readMetadata(
     execFile(
       ytDlpPath(),
       [
+        ...cookieArgs(),
+        ...jsRuntimeArgs(),
         "--no-playlist",
         "--no-warnings",
         "--skip-download",
         "--dump-single-json",
         "-f",
-        formatSelector(codecs),
+        formatSelector(codecs, true),
         `https://www.youtube.com/watch?v=${videoId}`,
       ],
       { timeout: 90_000, maxBuffer: 32 * 1024 * 1024, windowsHide: true },
@@ -324,6 +405,7 @@ function readMetadata(
 interface YoutubeInfo {
   metadata: Metadata;
   urls: string[];
+  headers?: Record<string, string>;
 }
 
 /**
@@ -339,12 +421,14 @@ function readYoutubeInfo(
     execFile(
       ytDlpPath(),
       [
+        ...cookieArgs(),
+        ...jsRuntimeArgs(),
         "--no-playlist",
         "--no-warnings",
         "--skip-download",
         "--dump-single-json",
         "-f",
-        formatSelector(codecs),
+        formatSelector(codecs, true),
         `https://www.youtube.com/watch?v=${videoId}`,
       ],
       { timeout: 90_000, maxBuffer: 32 * 1024 * 1024, windowsHide: true },
@@ -366,6 +450,7 @@ function readYoutubeInfo(
               vcodec?: string;
               acodec?: string;
               url?: string;
+              http_headers?: Record<string, string>;
             }>;
           };
 
@@ -389,6 +474,9 @@ function readYoutubeInfo(
 
           resolve({
             urls,
+            headers: videoFormat?.http_headers
+              ? { ...YOUTUBE_DEFAULT_HEADERS, ...videoFormat.http_headers }
+              : undefined,
             metadata: {
               title: String(data.title ?? "").trim(),
               durationMs: Math.round(Number(data.duration ?? 0) * 1000),
@@ -421,6 +509,8 @@ function download(
       `${videoId}.${codecCachePart(requestedCodec)}.%(ext)s`
     );
     const args = [
+      ...cookieArgs(),
+      ...jsRuntimeArgs(),
       "--no-playlist",
       "--no-warnings",
       "--newline",
@@ -776,10 +866,12 @@ function readStreamUrls(
     execFile(
       ytDlpPath(),
       [
+        ...cookieArgs(),
+        ...jsRuntimeArgs(),
         "--no-playlist",
         "--no-warnings",
         "-f",
-        formatSelector(codecs),
+        formatSelector(codecs, true),
         "-g",
         `https://www.youtube.com/watch?v=${videoId}`,
       ],
@@ -882,6 +974,7 @@ export async function resolveStreamSources(
         Math.round(Math.max(video.durationSeconds, audio.durationSeconds) * 1000),
       expiresAt: Date.now() + 20 * 60_000,
       requestedCodec,
+      headers: info?.headers,
       codec:
         metadata.vcodec !== "unknown"
           ? metadata.vcodec
@@ -899,6 +992,32 @@ export async function resolveStreamSources(
   return promise;
 }
 
+/** Invalida las URLs cacheadas de un vídeo (p. ej. tras un 403 de YouTube). */
+export function invalidateStreamSources(videoId: string): void {
+  const prefix = `${videoId}|`;
+  for (const key of [...streamCache.keys()]) {
+    if (key.startsWith(prefix)) streamCache.delete(key);
+  }
+}
+
+/**
+ * Entrada de ffmpeg para una pista. Normalmente se usa el proxy local
+ * (`/yt-raw`) para reescribir los rangos por sufijo. Si yt-dlp devolvió un
+ * manifiesto HLS, ffmpeg lo lee directamente: el proxy solo reenvía bytes y
+ * serviría el texto del `.m3u8` como si fuera vídeo.
+ */
+function ffmpegInput(
+  sources: StreamSources,
+  directUrl: string,
+  localUrl: string
+): { input: string; pre: string[] } {
+  if (!isManifestUrl(directUrl)) return { input: localUrl, pre: [] };
+
+  const headers = sources.headers ?? YOUTUBE_DEFAULT_HEADERS;
+  const ua = headers["User-Agent"] ?? YOUTUBE_DEFAULT_HEADERS["User-Agent"];
+  return { input: directUrl, pre: ["-user_agent", ua] };
+}
+
 /**
  * Lanza ffmpeg para remuxear (sin recodificar) desde `startSeconds` a MP4
  * fragmentado por stdout. Lee de nuestro proxy local (/yt-raw) porque
@@ -914,24 +1033,31 @@ export function spawnStreamProcess(
   const base = localBase.replace(/\/+$/, "");
   const codecQuery = `?codec=${encodeURIComponent(sources.requestedCodec ?? sources.codec ?? "unknown")}`;
 
+  const video = ffmpegInput(
+    sources,
+    sources.videoUrl,
+    `${base}/yt-raw/${sources.videoId}/v${codecQuery}`
+  );
+
   const args = [
     "-hide_banner",
     "-loglevel",
     "error",
     "-nostdin",
+    ...video.pre,
     "-ss",
     seek,
     "-i",
-    `${base}/yt-raw/${sources.videoId}/v${codecQuery}`,
+    video.input,
   ];
 
   if (sources.audioUrl) {
-    args.push(
-      "-ss",
-      seek,
-      "-i",
+    const audio = ffmpegInput(
+      sources,
+      sources.audioUrl,
       `${base}/yt-raw/${sources.videoId}/a${codecQuery}`
     );
+    args.push(...audio.pre, "-ss", seek, "-i", audio.input);
   }
 
   args.push("-map", "0:v:0");
@@ -1089,22 +1215,35 @@ function remuxToFile(
   sources: StreamSources,
   localBase: string,
   output: string,
-  onProgress?: (percent: number) => void
+  onProgress?: (percent: number) => void,
+  signal?: AbortSignal
 ): Promise<void> {
   return new Promise((resolve, reject) => {
     const base = localBase.replace(/\/+$/, "");
     const codecQuery = `?codec=${encodeURIComponent(sources.requestedCodec ?? sources.codec ?? "unknown")}`;
+
+    const video = ffmpegInput(
+      sources,
+      sources.videoUrl,
+      `${base}/yt-raw/${sources.videoId}/v${codecQuery}`
+    );
     const args = [
       "-hide_banner",
       "-loglevel",
       "error",
       "-nostdin",
+      ...video.pre,
       "-i",
-      `${base}/yt-raw/${sources.videoId}/v${codecQuery}`,
+      video.input,
     ];
 
     if (sources.audioUrl) {
-      args.push("-i", `${base}/yt-raw/${sources.videoId}/a${codecQuery}`);
+      const audio = ffmpegInput(
+        sources,
+        sources.audioUrl,
+        `${base}/yt-raw/${sources.videoId}/a${codecQuery}`
+      );
+      args.push(...audio.pre, "-i", audio.input);
     }
 
     args.push("-map", "0:v:0");
@@ -1132,6 +1271,7 @@ function remuxToFile(
     let pendingLine = "";
     let settled = false;
     let timeout: NodeJS.Timeout | null = null;
+    let onAbort: (() => void) | null = null;
 
     const finish = (err?: Error): void => {
       if (settled) return;
@@ -1140,6 +1280,7 @@ function remuxToFile(
         clearTimeout(timeout);
         timeout = null;
       }
+      if (signal && onAbort) signal.removeEventListener("abort", onAbort);
 
       if (err) {
         try {
@@ -1153,6 +1294,15 @@ function remuxToFile(
 
       resolve();
     };
+
+    if (signal) {
+      onAbort = () => finish(new Error("Preparación del vídeo cancelada."));
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
 
     const durationSeconds =
       sources.durationMs > 0 ? sources.durationMs / 1000 : 0;
@@ -1259,11 +1409,13 @@ export async function getBufferedYoutube(
   videoId: string,
   localBase: string,
   onProgress?: (percent: number) => void,
-  codecs?: readonly string[] | string
+  codecs?: readonly string[] | string,
+  signal?: AbortSignal
 ): Promise<BufferedYoutube | null> {
   if (!isValidYoutubeId(videoId)) {
     throw new Error("ID de YouTube no válido.");
   }
+  if (signal?.aborted) return null;
 
   const ordered =
     typeof codecs === "string"
@@ -1280,6 +1432,7 @@ export async function getBufferedYoutube(
 
   const promise = (async (): Promise<BufferedYoutube | null> => {
     const sources = await resolveStreamSources(videoId, ordered);
+    if (signal?.aborted) return null;
 
     const maxBytes = bufferMaxBytes();
     const declared = sources.videoSize + sources.audioSize;
@@ -1289,7 +1442,8 @@ export async function getBufferedYoutube(
     const output = path.join(dir, `${videoId}.mp4`);
 
     try {
-      await remuxToFile(sources, localBase, output, onProgress);
+      await remuxToFile(sources, localBase, output, onProgress, signal);
+      if (signal?.aborted) return null;
 
       const size = fs.statSync(output).size;
       if (size <= 0 || size > maxBytes) return null;

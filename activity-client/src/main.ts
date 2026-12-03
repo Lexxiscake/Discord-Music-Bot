@@ -114,21 +114,6 @@ const openVideoBtn = el<HTMLButtonElement>("#btn-open-video");
 const videoHintEl = el<HTMLParagraphElement>("#video-hint");
 const videoErrorEl = el<HTMLParagraphElement>("#video-error");
 
-// Navegador web (pestaña Web)
-const tabWebBtn = el<HTMLButtonElement>("#tab-web");
-const webPaneEl = el<HTMLDivElement>("#web-pane");
-const webUrlEl = el<HTMLInputElement>("#web-url");
-const webFrameEl = el<HTMLIFrameElement>("#web-frame");
-const webEmptyEl = el<HTMLDivElement>("#web-empty");
-const webBackBtn = el<HTMLButtonElement>("#web-back");
-const webForwardBtn = el<HTMLButtonElement>("#web-forward");
-const webReloadBtn = el<HTMLButtonElement>("#web-reload");
-const webGoBtn = el<HTMLButtonElement>("#web-go");
-const webExternalBtn = el<HTMLButtonElement>("#web-external");
-const webHelpExternalBtn = el<HTMLButtonElement>("#web-help-external");
-const webHelpShareBtn = el<HTMLButtonElement>("#web-help-share");
-const webShareTipEl = el<HTMLDivElement>("#web-share-tip");
-
 const autoplayOverlay = el<HTMLDivElement>("#autoplay-overlay");
 const startBtn = el<HTMLButtonElement>("#btn-start");
 const preparingOverlay = el<HTMLDivElement>("#preparing-overlay");
@@ -168,6 +153,9 @@ let streamPendingStart = 0;
 let streamSeekSeq = -1;
 let streamRetries = 0;
 let codecFailedAttempt: string | null = null;
+// Reintento único de la MISMA fuente antes de cambiar de códec: un 403
+// transitorio de YouTube se recupera sin descargar otro formato.
+let sameSourceRetryKey: string | null = null;
 
 // Un cliente puede entrar cuando el vídeo ya está en streaming pero el MP4
 // en RAM ya está listo (`memSrc`). Entonces usa el MP4 (Range/seek nativo)
@@ -186,12 +174,6 @@ let playerMode: PlayerMode = "local";
 // Pestaña de menú y origen del vídeo
 let videoSource: "youtube" | "direct" = "youtube";
 let youtubeMode: "stream" | "download" | "iframe" = "stream";
-
-// Pestaña activa (Anime / Vídeo / Web) y navegador web.
-type AppTab = "anime" | "video" | "web";
-let webHistory: string[] = [];
-let webHistoryIndex = -1;
-let webNavigated = false;
 
 let socket: WebSocket | null = null;
 let reconnectTimer: number | null = null;
@@ -460,9 +442,10 @@ function absoluteTime(): number {
   return Math.max(0, current + (isStream() ? streamOffset : 0));
 }
 
-function streamSrc(videoId: string, startSeconds: number): string {
+function streamSrc(videoId: string, startSeconds: number, codec?: string | null): string {
   const t = Math.max(0, Math.floor(startSeconds));
-  return `/yt-stream/${encodeURIComponent(videoId)}?t=${t}`;
+  const base = `/yt-stream/${encodeURIComponent(videoId)}?t=${t}`;
+  return codec ? `${base}&codec=${encodeURIComponent(codec)}` : base;
 }
 
 /** Recarga el flujo de YouTube desde `position` (segundos absolutos). */
@@ -471,7 +454,7 @@ function reloadStream(position: number): void {
 
   streamPendingStart = Math.max(0, position);
   streamOffset = 0;
-  videoEl.src = streamSrc(currentVideo.episodeId, streamPendingStart);
+  videoEl.src = streamSrc(currentVideo.episodeId, streamPendingStart, lastVideoState?.codec);
   videoEl.load();
 
   if (!lastVideoState.paused) attemptPlay();
@@ -756,6 +739,9 @@ function applyVideoState(state: VideoStatePayload): void {
     currentVideo.animeId !== animeId ||
     currentVideo.episodeId !== episodeId;
 
+  // Vídeo nuevo: vuelve a permitir un reintento de la misma fuente.
+  if (isNew) sameSourceRetryKey = null;
+
   // ── YouTube en streaming: cada posición es un flujo nuevo de ffmpeg.
   //    Se recarga solo al entrar o al hacer seek (seekSeq cambia). ──
   if (state.stream) {
@@ -801,7 +787,7 @@ function applyVideoState(state: VideoStatePayload): void {
       streamOffset = 0;
       hideAutoplay();
       videoEl.preload = "auto";
-      videoEl.src = streamSrc(episodeId, streamPendingStart);
+      videoEl.src = streamSrc(episodeId, streamPendingStart, state.codec);
       videoEl.load();
     } else if (usingMem) {
       // Mismo MP4 en RAM: sigue los seeks/sync sin recargar el flujo.
@@ -1013,6 +999,19 @@ videoEl.addEventListener("error", () => {
           ? "download"
           : "mem";
     const attemptKey = `${videoId}|${codec}|${lastVideoState.seekSeq ?? 0}|${videoEl.currentSrc}`;
+
+    // Antes de cambiar de códec, reintenta UNA vez la misma fuente: así un
+    // 403 transitorio de YouTube no obliga a descargar otro formato.
+    if (videoId && isStream() && sameSourceRetryKey !== attemptKey) {
+      sameSourceRetryKey = attemptKey;
+      playerTitleEl.textContent = "Reintentando vídeo…";
+      window.setTimeout(() => {
+        if (!isStream() || !currentVideo || !lastVideoState) return;
+        hideAutoplay();
+        reloadStream(Math.max(0, targetSeconds(lastVideoState)));
+      }, 1200);
+      return;
+    }
 
     if (videoId && codecFailedAttempt !== attemptKey) {
       codecFailedAttempt = attemptKey;
@@ -1247,105 +1246,15 @@ document.addEventListener("fullscreenchange", updateFullscreenIcon);
 // MENÚ: ANIME vs VÍDEO
 // ─────────────────────────────────────────────
 
-function setActiveTab(tab: AppTab): void {
-  const isAnime = tab === "anime";
-  const isVideo = tab === "video";
-  const isWeb = tab === "web";
+function setActiveTab(tab: "anime" | "video"): void {
+  const anime = tab === "anime";
 
-  tabAnimeBtn.classList.toggle("active", isAnime);
-  tabVideoBtn.classList.toggle("active", isVideo);
-  tabWebBtn.classList.toggle("active", isWeb);
-  tabAnimeBtn.setAttribute("aria-selected", String(isAnime));
-  tabVideoBtn.setAttribute("aria-selected", String(isVideo));
-  tabWebBtn.setAttribute("aria-selected", String(isWeb));
-
-  animePaneEl.classList.toggle("hidden", !isAnime);
-  videoPaneEl.classList.toggle("hidden", !isVideo);
-  webPaneEl.classList.toggle("hidden", !isWeb);
-
-  document.body.classList.toggle("web-active", isWeb);
-}
-
-// ─────────────────────────────────────────────
-// NAVEGADOR WEB (pestaña Web)
-// ─────────────────────────────────────────────
-
-/** Acepta `dominio.com`, `https://…`; rechaza esquemas peligrosos. */
-function normalizeWebUrl(raw: string): string | null {
-  const value = raw.trim();
-  if (!value) return null;
-  if (/^https?:\/\//i.test(value)) return value;
-  // Cualquier otro esquema (javascript:, data:, file:) se rechaza.
-  if (/^[a-z][a-z0-9+.-]*:/i.test(value)) return null;
-  return `https://${value}`;
-}
-
-function currentWebUrl(): string {
-  return webHistory[webHistoryIndex] ?? normalizeWebUrl(webUrlEl.value) ?? "";
-}
-
-function updateWebNavButtons(): void {
-  webBackBtn.disabled = webHistoryIndex <= 0;
-  webForwardBtn.disabled = webHistoryIndex >= webHistory.length - 1;
-}
-
-function webNavigate(raw: string, push = true): void {
-  const url = normalizeWebUrl(raw);
-  if (!url) {
-    webUrlEl.focus();
-    return;
-  }
-
-  if (push) {
-    webHistory = webHistory.slice(0, webHistoryIndex + 1);
-    if (webHistory[webHistoryIndex] !== url) {
-      webHistory.push(url);
-      webHistoryIndex = webHistory.length - 1;
-    }
-  }
-
-  webUrlEl.value = url;
-  webNavigated = true;
-  webEmptyEl.classList.add("hidden");
-  webFrameEl.src = url;
-  updateWebNavButtons();
-}
-
-function webBack(): void {
-  if (webHistoryIndex <= 0) return;
-  webHistoryIndex -= 1;
-  webNavigate(webHistory[webHistoryIndex], false);
-}
-
-function webForward(): void {
-  if (webHistoryIndex >= webHistory.length - 1) return;
-  webHistoryIndex += 1;
-  webNavigate(webHistory[webHistoryIndex], false);
-}
-
-function webReload(): void {
-  const url = currentWebUrl();
-  if (url) webNavigate(url, false);
-}
-
-async function openWebExternal(): Promise<void> {
-  const url = currentWebUrl();
-  if (!url) return;
-
-  try {
-    if (discordSdk) {
-      await discordSdk.commands.openExternalLink({ url });
-      return;
-    }
-  } catch (err) {
-    console.warn("[Activity] openExternalLink falló (web), uso window.open:", err);
-  }
-
-  try {
-    window.open(url, "_blank", "noopener,noreferrer");
-  } catch (err) {
-    console.warn("[Activity] No se pudo abrir la web externa:", err);
-  }
+  tabAnimeBtn.classList.toggle("active", anime);
+  tabVideoBtn.classList.toggle("active", !anime);
+  tabAnimeBtn.setAttribute("aria-selected", String(anime));
+  tabVideoBtn.setAttribute("aria-selected", String(!anime));
+  animePaneEl.classList.toggle("hidden", !anime);
+  videoPaneEl.classList.toggle("hidden", anime);
 }
 
 function setVideoSource(source: "youtube" | "direct"): void {
@@ -1504,28 +1413,6 @@ function startVideoFromInput(): void {
 
 tabAnimeBtn.addEventListener("click", () => setActiveTab("anime"));
 tabVideoBtn.addEventListener("click", () => setActiveTab("video"));
-tabWebBtn.addEventListener("click", () => setActiveTab("web"));
-
-// Navegador web
-webGoBtn.addEventListener("click", () => webNavigate(webUrlEl.value));
-webBackBtn.addEventListener("click", webBack);
-webForwardBtn.addEventListener("click", webForward);
-webReloadBtn.addEventListener("click", webReload);
-webExternalBtn.addEventListener("click", () => void openWebExternal());
-webHelpExternalBtn.addEventListener("click", () => void openWebExternal());
-webHelpShareBtn.addEventListener("click", () => {
-  webShareTipEl.classList.toggle("hidden");
-});
-webUrlEl.addEventListener("keydown", (event) => {
-  if (event.key === "Enter") {
-    event.preventDefault();
-    webNavigate(webUrlEl.value);
-  }
-});
-webFrameEl.addEventListener("load", () => {
-  // El `load` inicial (about:blank) no debe ocultar la ayuda.
-  if (webNavigated) webEmptyEl.classList.add("hidden");
-});
 
 srcYoutubeBtn.addEventListener("click", () => setVideoSource("youtube"));
 srcDirectBtn.addEventListener("click", () => setVideoSource("direct"));

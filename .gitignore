@@ -5,4 +5,6 @@ dist/
 lavalink-server/
 *.log
 .cache/
-youtube-cache/
+youtube-cache/cookies.txt
+bot.log*
+tunnel.*.log

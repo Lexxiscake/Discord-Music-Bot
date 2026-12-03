@@ -15,7 +15,9 @@ import path from "path";
 import { WebSocketServer, WebSocket } from "ws";
 import { getEpisode, publicLibrary, scanLibrary } from "./media";
 import {
+  YOUTUBE_DEFAULT_HEADERS,
   getBufferedYoutube,
+  invalidateStreamSources,
   isValidYoutubeId,
   normalizeCodec,
   prepareYoutube,
@@ -26,6 +28,7 @@ import {
   youtubeFile,
   youtubeStatus,
   type BufferedYoutube,
+  type StreamSources,
   type YoutubeJob,
 } from "./youtube";
 
@@ -539,6 +542,11 @@ async function startYoutubeFast(
     const bufferStartedAt = Date.now();
     let bufferError: string | null = null;
 
+    // Si el arranque rápido cae a streaming, este controlador cancela la
+    // descarga del MP4 en RAM. Sin esto, el búfer y el flujo descargarían el
+    // mismo vídeo a la vez y YouTube responde 403 por exceso de peticiones.
+    const bufferAbort = new AbortController();
+
     const bufferPromise = getBufferedYoutube(
       videoId,
       localBaseUrl,
@@ -550,7 +558,8 @@ async function startYoutubeFast(
         current.progress = Math.max(0, Math.min(99, Math.round(percent)));
         broadcast(guildId, serializeVideo(current));
       },
-      ordered
+      ordered,
+      bufferAbort.signal
     );
 
     // Si gana el timeout, este rechazo no debe quedar sin manejar.
@@ -562,11 +571,15 @@ async function startYoutubeFast(
       bufferPromise
         .then((value) => ({ value }))
         .catch((err) => {
-          bufferError = (err as Error).message || "unknown_buffer_error";
-          console.warn(
-            `[Activity] Buffer en RAM falló (${videoId}); se usa streaming:`,
-            (err as Error).message
-          );
+          const message = (err as Error).message || "unknown_buffer_error";
+          bufferError = message;
+          // Cancelar el búfer al elegir streaming es normal, no un fallo.
+          if (!/cancelada/i.test(message)) {
+            console.warn(
+              `[Activity] Buffer en RAM falló (${videoId}); se usa streaming:`,
+              message
+            );
+          }
           return { value: null as BufferedYoutube | null };
         }),
       new Promise<{ value: BufferedYoutube | null }>((resolve) => {
@@ -579,6 +592,9 @@ async function startYoutubeFast(
     ]);
 
     bufferedVideo = winner.value;
+
+    // Se eligió streaming: cancelar el búfer para no descargar dos veces.
+    if (!bufferedVideo) bufferAbort.abort();
 
     // Streaming elegido: cuando el buffer termine, se publica `memSrc` para
     // que los clientes que entren después usen el MP4 en RAM (Range/seek
@@ -1276,12 +1292,12 @@ export function startActivityServer(): void {
         return;
       }
 
-      let sources;
+      const codecParam =
+        typeof req.query.codec === "string" ? req.query.codec : undefined;
+
+      let sources: StreamSources;
       try {
-        sources = await resolveStreamSources(
-          videoId,
-          typeof req.query.codec === "string" ? req.query.codec : undefined
-        );
+        sources = await resolveStreamSources(videoId, codecParam);
       } catch (err) {
         if (!res.headersSent) {
           res.status(502).json({ error: "source_failed", message: (err as Error).message });
@@ -1289,31 +1305,92 @@ export function startActivityServer(): void {
         return;
       }
 
-      const target = kind === "audio" ? sources.audioUrl : sources.videoUrl;
-      const size = kind === "audio" ? sources.audioSize : sources.videoSize;
+      const pickTarget = (
+        value: StreamSources
+      ): { target: string | null; size: number } => ({
+        target: kind === "audio" ? value.audioUrl : value.videoUrl,
+        size: kind === "audio" ? value.audioSize : value.videoSize,
+      });
+
+      let { target, size } = pickTarget(sources);
 
       if (!target) {
         res.status(404).json({ error: "not_available" });
         return;
       }
 
-      let range = req.headers.range?.trim();
-      if (range && size > 0) {
-        const suffix = /^bytes=-(\d+)$/.exec(range);
-        if (suffix) {
-          const wanted = Math.min(Number(suffix[1]), size);
-          range = `bytes=${size - wanted}-${size - 1}`;
-        }
-      }
+      const rewriteRange = (raw: string | undefined, total: number): string | undefined => {
+        if (!raw || total <= 0) return raw;
+        const suffix = /^bytes=-(\d+)$/.exec(raw.trim());
+        if (!suffix) return raw;
+        const wanted = Math.min(Number(suffix[1]), total);
+        return `bytes=${total - wanted}-${total - 1}`;
+      };
+
+      let range = rewriteRange(req.headers.range, size);
 
       const controller = new AbortController();
       res.on("close", () => controller.abort());
 
+      // YouTube exige las mismas cabeceras que usa yt-dlp para descargar el
+      // formato. Sin ellas (o con una URL caducada) googlevideo responde 403.
+      const openUpstream = (
+        value: StreamSources,
+        targetUrl: string,
+        rangeHeader: string | undefined
+      ): Promise<Response> => {
+        const headers: Record<string, string> = {
+          ...YOUTUBE_DEFAULT_HEADERS,
+          ...(value.headers ?? {}),
+        };
+        if (rangeHeader) headers.Range = rangeHeader;
+        return fetch(targetUrl, { headers, signal: controller.signal });
+      };
+
       try {
-        const upstream = await fetch(target, {
-          headers: range ? { Range: range } : {},
-          signal: controller.signal,
-        });
+        let upstream = await openUpstream(sources, target, range);
+
+        const transient = (status: number): boolean =>
+          status === 401 || status === 403 || status === 410;
+        const discard = async (): Promise<void> => {
+          try { await upstream.body?.cancel(); } catch { /* ignorar */ }
+        };
+
+        // YouTube tarda ~1 s en validar una URL recién firmada: el primer
+        // intento suele responder 403 y el mismo URL funciona poco después.
+        // Reintentar la MISMA URL evita lanzar otro yt-dlp (y otro 403).
+        for (let attempt = 0; attempt < 2 && transient(upstream.status); attempt += 1) {
+          await discard();
+          await new Promise((resolve) => setTimeout(resolve, 900));
+          upstream = await openUpstream(sources, target, range);
+        }
+
+        // Sigue fallando: la URL cacheada ya no vale. Se resuelve de nuevo,
+        // se deja pasar la ventana de propagación y se reintenta una vez.
+        if (transient(upstream.status)) {
+          const status = upstream.status;
+          await discard();
+
+          console.warn(
+            `[Activity] /yt-raw ${videoId} ${kind} ${status}; resolviendo fuentes de nuevo`
+          );
+          invalidateStreamSources(videoId);
+          await new Promise((resolve) => setTimeout(resolve, 500));
+
+          const fresh = await resolveStreamSources(videoId, codecParam);
+          const freshTarget = pickTarget(fresh);
+          if (!freshTarget.target) {
+            res.status(404).json({ error: "not_available" });
+            return;
+          }
+
+          sources = fresh;
+          target = freshTarget.target;
+          size = freshTarget.size;
+          range = rewriteRange(req.headers.range, size);
+          await new Promise((resolve) => setTimeout(resolve, 800));
+          upstream = await openUpstream(sources, target, range);
+        }
 
         res.status(upstream.status);
         res.setHeader("Accept-Ranges", "bytes");
