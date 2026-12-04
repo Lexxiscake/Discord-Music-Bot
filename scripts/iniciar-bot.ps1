@@ -6,19 +6,20 @@
     1. Comprueba requisitos (Node, npm, Java, Lavalink.jar).
     2. Compila la Activity y el servidor.
     3. Reinicia Lavalink (puerto 2333) si no esta corriendo.
-    4. Arranca el bot en segundo plano con logs.
-    5. Opcionalmente abre un tunel Cloudflare para la Activity.
+    4. Activa el tunel fijo de Tailscale Funnel para la Activity.
+    5. Arranca el bot en segundo plano con logs.
 
   Uso:
-    iniciar-bot.bat                 -> compila y arranca en segundo plano
+    iniciar-bot.bat                 -> compila y arranca en segundo plano (con Funnel)
     iniciar-bot.bat -NoBuild        -> arranca sin recompilar
-    iniciar-bot.bat -Tunnel         -> ademas abre tunel Cloudflare
+    iniciar-bot.bat -NoTunnel       -> arranca sin tunel publico
     iniciar-bot.bat -Foreground     -> arranca en primer plano (Ctrl+C)
     iniciar-bot.bat -Stop           -> detiene bot, Lavalink y tunel
 #>
 [CmdletBinding()]
 param(
   [switch]$NoBuild,
+  [switch]$NoTunnel,
   [switch]$Tunnel,
   [switch]$Foreground,
   [switch]$Stop
@@ -35,9 +36,10 @@ $botLog = Join-Path $root 'bot.log'
 $botErrLog = Join-Path $root 'bot.log.err'
 $lavalinkLog = Join-Path $lavalinkDir 'lavalink-run.log'
 $lavalinkErrLog = Join-Path $lavalinkDir 'lavalink-run.err.log'
-$tunnelOutLog = Join-Path $root 'tunnel.out.log'
-$tunnelErrLog = Join-Path $root 'tunnel.err.log'
 $cookiesFile = Join-Path $root 'youtube-cache\cookies.txt'
+$tailscaleExe = Join-Path $env:ProgramFiles 'Tailscale\tailscale.exe'
+$activityPort = 3000
+$funnelUrl = $null
 
 function Step($text) { Write-Host "`n==> $text" -ForegroundColor Cyan }
 function Ok($text) { Write-Host "  [OK] $text" -ForegroundColor Green }
@@ -69,8 +71,77 @@ function Stop-Lavalink {
 }
 
 function Stop-Tunnel {
+  # Tuneles rapidos antiguos de Cloudflare (ya no se usan).
   Get-CimInstance Win32_Process -Filter "Name='cloudflared.exe'" |
     ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+
+  if (Test-Path $tailscaleExe) {
+    & $tailscaleExe funnel --https=443 off 2>&1 | Out-Null
+  }
+}
+
+function Get-TailscaleDnsName {
+  if (-not (Test-Path $tailscaleExe)) { return $null }
+  try {
+    $raw = & $tailscaleExe status --json 2>$null | Out-String
+    if (-not $raw -or -not $raw.Trim().StartsWith('{')) { return $null }
+    $info = $raw | ConvertFrom-Json
+    if ($info.BackendState -ne 'Running' -or -not $info.Self.Online) { return $null }
+    return ($info.Self.DNSName -replace '\.$', '')
+  } catch {
+    return $null
+  }
+}
+
+function Start-Funnel([int]$port) {
+  if (-not (Test-Path $tailscaleExe)) {
+    Warn "Tailscale no esta instalado. La Activity no tendra URL publica fija."
+    return $null
+  }
+
+  $dnsName = Get-TailscaleDnsName
+  if (-not $dnsName) {
+    Warn 'Tailscale no esta conectado. Abre Tailscale e inicia sesion.'
+    return $null
+  }
+  $url = "https://$dnsName"
+
+  $funnelOut = Join-Path $env:TEMP 'aiko-funnel.out'
+  $funnelErr = Join-Path $env:TEMP 'aiko-funnel.err'
+  Remove-Item $funnelOut, $funnelErr -Force -ErrorAction SilentlyContinue
+  $proc = Start-Process -FilePath $tailscaleExe -ArgumentList 'funnel', '--bg', "$port" `
+    -WindowStyle Hidden -RedirectStandardOutput $funnelOut -RedirectStandardError $funnelErr -PassThru
+
+  # Si Funnel aun no esta habilitado en la cuenta, el comando se queda esperando.
+  if (-not $proc.WaitForExit(25000)) {
+    Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+  }
+
+  $output = (Get-Content $funnelOut -Raw -ErrorAction SilentlyContinue) +
+            (Get-Content $funnelErr -Raw -ErrorAction SilentlyContinue)
+
+  $status = (& $tailscaleExe funnel status 2>&1 | Out-String)
+  if ($status -notmatch [regex]::Escape($dnsName)) {
+    $login = [regex]::Match($output, 'https://login\.tailscale\.com/\S+')
+    if ($login.Success) {
+      Warn "Funnel no esta habilitado en tu cuenta. Activalo en: $($login.Value)"
+    } else {
+      Warn 'No se pudo activar Funnel. Revisa: tailscale funnel status'
+    }
+    return $null
+  }
+
+  return $url
+}
+
+function Test-FunnelHttp([string]$url) {
+  $deadline = (Get-Date).AddSeconds(25)
+  while ((Get-Date) -lt $deadline) {
+    $code = (curl.exe -s -o NUL -w '%{http_code}' --max-time 8 "$url/healthz")
+    if ($code -eq '200') { return $true }
+    Start-Sleep -Milliseconds 1000
+  }
+  return $false
 }
 
 if ($Stop) {
@@ -170,37 +241,21 @@ if (Test-Port 2333) {
   }
 }
 
-# --- 5. Tunel (opcional) ---------------------------------------------------
-$tunnelUrl = $null
-if ($Tunnel) {
-  Step 'Abriendo tunel Cloudflare (URL temporal)'
-  Remove-Item $tunnelOutLog, $tunnelErrLog -Force -ErrorAction SilentlyContinue
-  Start-Process -FilePath 'cloudflared' `
-    -ArgumentList 'tunnel', '--url', 'http://127.0.0.1:3000', '--no-autoupdate' `
-    -WorkingDirectory $root -WindowStyle Hidden `
-    -RedirectStandardOutput $tunnelOutLog -RedirectStandardError $tunnelErrLog | Out-Null
+# --- 5. Tunel fijo (Tailscale Funnel) -------------------------------------
+# La Activity se sirve desde el propio bot (puerto 3000); el tunel solo
+# necesita estar configurado antes de arrancar y se comprueba al final.
+if (-not $NoTunnel) {
+  Step 'Activando tunel fijo (Tailscale Funnel)'
+  # Limpia tuneles rapidos de Cloudflare que hayan quedado de antes.
+  Get-CimInstance Win32_Process -Filter "Name='cloudflared.exe'" |
+    ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 
-  $deadline = (Get-Date).AddSeconds(30)
-  while ((Get-Date) -lt $deadline -and -not $tunnelUrl) {
-    Start-Sleep -Milliseconds 500
-    foreach ($logFile in @($tunnelOutLog, $tunnelErrLog)) {
-      if (Test-Path $logFile) {
-        $match = Select-String -Path $logFile `
-          -Pattern 'https://[a-z0-9-]+\.trycloudflare\.com' -AllMatches -ErrorAction SilentlyContinue |
-          Select-Object -First 1
-        if ($match) {
-          $tunnelUrl = $match.Matches[0].Value
-          break
-        }
-      }
-    }
+  $funnelUrl = Start-Funnel $activityPort
+  if ($funnelUrl) {
+    Ok "Tunel configurado: $funnelUrl -> http://127.0.0.1:$activityPort"
   }
-
-  if ($tunnelUrl) {
-    Ok "Tunel activo: $tunnelUrl"
-  } else {
-    Warn "No se pudo leer la URL del tunel. Revisa $tunnelErrLog"
-  }
+} else {
+  Warn 'Tunel omitido (-NoTunnel): la Activity solo sera accesible en local.'
 }
 
 # --- 6. Bot ----------------------------------------------------------------
@@ -236,14 +291,27 @@ if ($ready) {
   Warn "El bot no confirmo el arranque en 60 s. Revisa $botLog y $botErrLog."
 }
 
-# --- 7. Resumen ------------------------------------------------------------
+# --- 7. Comprobar el tunel fijo -------------------------------------------
+$funnelOk = $false
+if ($funnelUrl) {
+  Step 'Comprobando la URL publica de la Activity'
+  $funnelOk = Test-FunnelHttp $funnelUrl
+  if ($funnelOk) {
+    Ok "La Activity responde en $funnelUrl"
+  } else {
+    Warn "El tunel aun no responde. Revisa: tailscale funnel status"
+  }
+}
+
+# --- 8. Resumen ------------------------------------------------------------
 Step 'Resumen'
 Write-Host '  Musica / Lavalink : http://127.0.0.1:2333'
-Write-Host '  Activity (local)  : http://127.0.0.1:3000'
-if ($tunnelUrl) {
-  Write-Host "  Activity (publica): $tunnelUrl" -ForegroundColor Green
-  Warn 'Si la URL del tunel cambio, actualizala en el Developer Portal de Discord.'
-} elseif (-not $Tunnel) {
-  Write-Host '  Activity (publica): usa -Tunnel para abrir un tunel Cloudflare'
+Write-Host "  Activity (local)  : http://127.0.0.1:$activityPort"
+if ($funnelUrl) {
+  $color = if ($funnelOk) { 'Green' } else { 'Yellow' }
+  Write-Host "  Activity (publica): $funnelUrl" -ForegroundColor $color
+  Write-Host '  Esta URL es fija: no hace falta tocar el Developer Portal.'
+} else {
+  Write-Host '  Activity (publica): sin tunel (usa el lanzador sin -NoTunnel)'
 }
-Write-Host "  Logs              : bot.log, bot.log.err$(if ($Tunnel) { ', tunnel.err.log' })"
+Write-Host "  Logs              : bot.log, bot.log.err"
