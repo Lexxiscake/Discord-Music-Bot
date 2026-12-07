@@ -27,6 +27,36 @@
         <div class="player-top">
           <button id="btn-library" class="pill" type="button">☰ Anime</button>
           <div id="player-title" class="player-title"></div>
+          <button
+            id="btn-quick-queue"
+            class="pill queue-pill"
+            type="button"
+            title="Añadir un vídeo a la cola"
+            aria-expanded="false"
+            aria-controls="quick-queue"
+          >
+            ＋ Cola
+            <span id="quick-queue-badge" class="queue-badge hidden"></span>
+          </button>
+          <div id="quick-queue" class="quick-queue hidden" role="dialog" aria-label="Añadir a la cola">
+            <div class="quick-head">
+              <span>Añadir a la cola</span>
+              <span id="quick-queue-count" class="quick-count">Vacía</span>
+            </div>
+            <div class="quick-row">
+              <input
+                id="quick-queue-url"
+                class="quick-input"
+                type="url"
+                inputmode="url"
+                autocomplete="off"
+                placeholder="YouTube o URL de vídeo"
+                aria-label="URL del vídeo para la cola"
+              />
+              <button id="quick-queue-add" class="quick-add" type="button">Añadir</button>
+            </div>
+            <p id="quick-queue-msg" class="quick-msg" role="status"></p>
+          </div>
           <button id="btn-open-youtube" class="pill hidden" type="button" title="Abrir en YouTube fuera de Discord">Abrir en YouTube</button>
           <button id="btn-close-video" class="pill danger" type="button">✕</button>
         </div>

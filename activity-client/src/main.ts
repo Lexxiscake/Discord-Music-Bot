@@ -129,6 +129,15 @@ const queueEmptyEl = el<HTMLParagraphElement>("#queue-empty");
 const videoHintEl = el<HTMLParagraphElement>("#video-hint");
 const videoErrorEl = el<HTMLParagraphElement>("#video-error");
 
+// Cola rápida sobre el vídeo (sin salir de la reproducción).
+const quickQueueBtn = el<HTMLButtonElement>("#btn-quick-queue");
+const quickQueueEl = el<HTMLDivElement>("#quick-queue");
+const quickQueueBadgeEl = el<HTMLSpanElement>("#quick-queue-badge");
+const quickQueueCountEl = el<HTMLSpanElement>("#quick-queue-count");
+const quickQueueUrlEl = el<HTMLInputElement>("#quick-queue-url");
+const quickQueueAddBtn = el<HTMLButtonElement>("#quick-queue-add");
+const quickQueueMsgEl = el<HTMLParagraphElement>("#quick-queue-msg");
+
 const autoplayOverlay = el<HTMLDivElement>("#autoplay-overlay");
 const startBtn = el<HTMLButtonElement>("#btn-start");
 const preparingOverlay = el<HTMLDivElement>("#preparing-overlay");
@@ -875,6 +884,7 @@ function stopLocalVideo(): void {
   openYoutubeBtn.classList.add("hidden");
   playerTitleEl.textContent = "";
   closeDrawer();
+  setQuickQueueOpen(false);
 
   if (gifActive) {
     gifFull = true;
@@ -1346,6 +1356,11 @@ function renderQueue(): void {
   queueEmptyEl.classList.toggle("hidden", queueItems.length > 0);
   queueClearBtn.disabled = queueItems.length === 0;
 
+  const count = queueItems.length;
+  quickQueueBadgeEl.textContent = count > 9 ? "9+" : String(count);
+  quickQueueBadgeEl.classList.toggle("hidden", count === 0);
+  quickQueueCountEl.textContent = count ? `${count} en cola` : "Vacía";
+
   queueItems.forEach((item, index) => {
     const li = document.createElement("li");
     li.className = "queue-item";
@@ -1435,6 +1450,105 @@ function addVideoToQueue(): void {
   });
   videoUrlEl.value = "";
 }
+
+// ─────────────────────────────────────────────
+// COLA RÁPIDA SOBRE EL VÍDEO
+// ─────────────────────────────────────────────
+
+function setQuickQueueMessage(
+  text: string,
+  kind: "ok" | "error" | "" = ""
+): void {
+  quickQueueMsgEl.textContent = text;
+  quickQueueMsgEl.classList.toggle("error", kind === "error");
+  quickQueueMsgEl.classList.toggle("ok", kind === "ok");
+}
+
+function setQuickQueueOpen(open: boolean): void {
+  quickQueueEl.classList.toggle("hidden", !open);
+  quickQueueBtn.setAttribute("aria-expanded", String(open));
+
+  if (open) {
+    setQuickQueueMessage("");
+    quickQueueUrlEl.focus({ preventScroll: true });
+  }
+}
+
+/**
+ * Modo de YouTube para la cola rápida: imita lo que se está viendo.
+ * Si el vídeo actual va por streaming, Rápido; si es una descarga (/yt/),
+ * Calidad. Si no hay pista, usa la última elección del menú.
+ */
+function quickQueueYoutubeMode(): "stream" | "download" {
+  if (lastVideoState?.sourceType === "youtube" && lastVideoState.stream) {
+    return "stream";
+  }
+  if (lastVideoState?.src?.startsWith("/yt/")) return "download";
+  return youtubeMode === "download" ? "download" : "stream";
+}
+
+function addQuickQueue(): void {
+  const raw = quickQueueUrlEl.value.trim();
+
+  if (!raw) {
+    setQuickQueueMessage("Pega una URL.", "error");
+    return;
+  }
+
+  const videoId = extractYoutubeId(raw);
+  if (videoId) {
+    send({
+      type: "queueAdd",
+      sourceType: "youtube",
+      url: raw,
+      playMode: quickQueueYoutubeMode(),
+    });
+    quickQueueUrlEl.value = "";
+    setQuickQueueMessage("Añadido a la cola.", "ok");
+    return;
+  }
+
+  if (!isDirectVideoUrl(raw)) {
+    setQuickQueueMessage("URL de YouTube o MP4/WebM no válida.", "error");
+    return;
+  }
+
+  send({
+    type: "queueAdd",
+    sourceType: "direct",
+    src: raw,
+    title: titleFromUrl(raw),
+  });
+  quickQueueUrlEl.value = "";
+  setQuickQueueMessage("Añadido a la cola.", "ok");
+}
+
+quickQueueBtn.addEventListener("click", () => {
+  setQuickQueueOpen(quickQueueEl.classList.contains("hidden"));
+});
+
+quickQueueAddBtn.addEventListener("click", addQuickQueue);
+
+quickQueueUrlEl.addEventListener("keydown", (event) => {
+  if (event.key !== "Enter") return;
+  event.preventDefault();
+  addQuickQueue();
+});
+
+// Cerrar al pulsar fuera o con Escape (no afecta al vídeo).
+document.addEventListener("pointerdown", (event) => {
+  if (quickQueueEl.classList.contains("hidden")) return;
+  const target = event.target as Node | null;
+  if (!target) return;
+  if (quickQueueEl.contains(target) || quickQueueBtn.contains(target)) return;
+  setQuickQueueOpen(false);
+});
+
+document.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape") return;
+  if (quickQueueEl.classList.contains("hidden")) return;
+  setQuickQueueOpen(false);
+});
 
 // extractYoutubeId vive en `./youtube-player` (watch?v=, youtu.be, shorts,
 // embed, youtube-nocookie, `/.proxy/youtube/embed/...`, ID pelado).
@@ -1656,6 +1770,10 @@ function handleMessage(raw: string): void {
     case "queueError":
       setActiveTab("video");
       showVideoError(message.message || "No se pudo actualizar la cola.");
+      setQuickQueueMessage(
+        message.message || "No se pudo actualizar la cola.",
+        "error"
+      );
       break;
     case "videoStop":
       stopLocalVideo();
