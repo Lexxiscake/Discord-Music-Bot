@@ -137,6 +137,7 @@ const quickQueueCountEl = el<HTMLSpanElement>("#quick-queue-count");
 const quickQueueUrlEl = el<HTMLInputElement>("#quick-queue-url");
 const quickQueueAddBtn = el<HTMLButtonElement>("#quick-queue-add");
 const quickQueueMsgEl = el<HTMLParagraphElement>("#quick-queue-msg");
+const skipVideoBtn = el<HTMLButtonElement>("#btn-skip-video");
 
 const autoplayOverlay = el<HTMLDivElement>("#autoplay-overlay");
 const startBtn = el<HTMLButtonElement>("#btn-start");
@@ -1361,6 +1362,16 @@ function renderQueue(): void {
   quickQueueBadgeEl.classList.toggle("hidden", count === 0);
   quickQueueCountEl.textContent = count ? `${count} en cola` : "Vacía";
 
+  // Saltar solo tiene sentido si hay algo esperando en la cola.
+  skipVideoBtn.classList.toggle("hidden", count === 0);
+  skipVideoBtn.title = count
+    ? `Siguiente de la cola (${count} en espera)`
+    : "Siguiente de la cola";
+  skipVideoBtn.setAttribute(
+    "aria-label",
+    count ? `Siguiente de la cola (${count} en espera)` : "Siguiente de la cola"
+  );
+
   queueItems.forEach((item, index) => {
     const li = document.createElement("li");
     li.className = "queue-item";
@@ -1528,6 +1539,10 @@ quickQueueBtn.addEventListener("click", () => {
 });
 
 quickQueueAddBtn.addEventListener("click", addQuickQueue);
+
+skipVideoBtn.addEventListener("click", () => {
+  send({ type: "videoSkip" });
+});
 
 quickQueueUrlEl.addEventListener("keydown", (event) => {
   if (event.key !== "Enter") return;

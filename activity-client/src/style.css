@@ -369,6 +369,13 @@ body.player-active #player {
   gap: 0.35rem;
 }
 
+.skip-pill {
+  flex: 0 0 auto;
+  padding: 0.42rem 0.6rem;
+  line-height: 1;
+  font-size: 0.82rem;
+}
+
 .queue-badge {
   min-width: 1.15rem;
   height: 1.15rem;

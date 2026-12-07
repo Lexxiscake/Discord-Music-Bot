@@ -1234,6 +1234,23 @@ function handleVideoMessage(guildId: string, ws: WebSocket, message: ClientMessa
     return;
   }
 
+  // ── Skip: corta el vídeo actual y pone el siguiente de la cola. ──
+  if (type === "videoSkip") {
+    const current = videoStates.get(guildId);
+    if (!current) return;
+
+    // Sin elementos en cola no hay a dónde saltar (el botón ni se muestra).
+    if (!videoQueues.get(guildId)?.length) return;
+
+    // Corta la descarga/flujo de YouTube antes de cambiar de fuente.
+    if (current.sourceType === "youtube") detachYoutube(guildId);
+
+    if (advanceQueue(guildId)) {
+      console.log(`[Activity] Skip en guild ${guildId}: siguiente de la cola`);
+    }
+    return;
+  }
+
   if (type === "videoEnded") {
     const current = videoStates.get(guildId);
     if (!current) return;
