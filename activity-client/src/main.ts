@@ -188,6 +188,17 @@ let sameSourceRetryKey: string | null = null;
 let usingMem = false;
 let memSrcInUse = "";
 
+// Vigilante de atascos del flujo de YouTube (`/yt-stream`). Si el vídeo deja
+// de avanzar sin dar error, se recarga desde la última posición. No afecta
+// al anime local, a los vídeos directos ni al MP4 en RAM.
+const STREAM_STALL_MS = 10_000;
+const STREAM_HEALTHY_MS = 20_000;
+const STREAM_MAX_STALL_RETRIES = 3;
+let streamStallTimer: number | null = null;
+let streamStallRetries = 0;
+let streamHealthySince = 0;
+let lastStreamProgressTime = -1;
+
 // Momento local (performance.now) en que se recibió el último estado. Evita
 // depender del reloj de cada usuario para calcular la posición de sync.
 let lastVideoStateAt = 0;
@@ -480,12 +491,78 @@ function streamSrc(videoId: string, startSeconds: number, codec?: string | null)
 function reloadStream(position: number): void {
   if (!currentVideo || !lastVideoState?.stream) return;
 
+  // El reintento lo controla el vigilante: no reiniciamos el contador aquí.
+  clearStreamStallWatch();
+  streamHealthySince = 0;
+
   streamPendingStart = Math.max(0, position);
   streamOffset = 0;
   videoEl.src = streamSrc(currentVideo.episodeId, streamPendingStart, lastVideoState?.codec);
   videoEl.load();
 
   if (!lastVideoState.paused) attemptPlay();
+}
+
+function clearStreamStallWatch(): void {
+  if (streamStallTimer !== null) {
+    window.clearTimeout(streamStallTimer);
+    streamStallTimer = null;
+  }
+}
+
+function resetStreamStallWatch(): void {
+  clearStreamStallWatch();
+  streamStallRetries = 0;
+  streamHealthySince = 0;
+  lastStreamProgressTime = -1;
+}
+
+/** El flujo avanza: cancela el vigilante y premia la reproducción estable. */
+function noteStreamProgress(): void {
+  if (!isStream()) return;
+
+  const time = videoEl.currentTime;
+  if (!Number.isFinite(time) || time === lastStreamProgressTime) return;
+
+  lastStreamProgressTime = time;
+  clearStreamStallWatch();
+
+  const now = performance.now();
+  if (streamHealthySince === 0) {
+    streamHealthySince = now;
+  } else if (now - streamHealthySince >= STREAM_HEALTHY_MS) {
+    // 20 s seguidos avanzando: vuelve a permitir reintentos si hiciera falta.
+    streamStallRetries = 0;
+  }
+}
+
+function scheduleStreamStallWatch(): void {
+  if (streamStallTimer !== null) return;
+  if (!isStream() || !currentVideo || !lastVideoState) return;
+  if (lastVideoState.paused || videoEl.paused || videoEl.ended) return;
+
+  streamStallTimer = window.setTimeout(() => {
+    streamStallTimer = null;
+
+    if (!isStream() || !currentVideo || !lastVideoState) return;
+    if (lastVideoState.paused || videoEl.paused || videoEl.ended || seeking) {
+      return;
+    }
+
+    if (streamStallRetries >= STREAM_MAX_STALL_RETRIES) {
+      console.warn("[Activity] Flujo de YouTube atascado: sin más reintentos.");
+      return;
+    }
+
+    streamStallRetries += 1;
+    streamHealthySince = 0;
+    const position = absoluteTime();
+    console.warn(
+      `[Activity] Flujo atascado; reconectando en ${Math.floor(position)} s ` +
+        `(${streamStallRetries}/${STREAM_MAX_STALL_RETRIES}).`
+    );
+    reloadStream(position);
+  }, STREAM_STALL_MS);
 }
 
 function updatePlayPause(paused: boolean): void {
@@ -796,6 +873,7 @@ function applyVideoState(state: VideoStatePayload): void {
       seeking = false;
       pendingSeekSeconds = targetSeconds(state);
       hideAutoplay();
+      clearStreamStallWatch();
       videoEl.preload = "auto";
       videoEl.src = memSrc;
       videoEl.load();
@@ -809,6 +887,7 @@ function applyVideoState(state: VideoStatePayload): void {
       memSrcInUse = "";
       streamSeekSeq = seq;
       streamRetries = 0;
+      resetStreamStallWatch();
       pendingSeekSeconds = null;
       seeking = false;
       streamPendingStart = Math.max(0, state.positionMs / 1000);
@@ -837,6 +916,7 @@ function applyVideoState(state: VideoStatePayload): void {
   streamSeekSeq = -1;
   streamOffset = 0;
   streamRetries = 0;
+  clearStreamStallWatch();
   // YouTube en MP4: precarga para evitar cortes al empezar. El anime sigue
   // con `metadata` (no se toca su comportamiento).
   videoEl.preload = isYoutube ? "auto" : "metadata";
@@ -867,6 +947,7 @@ function stopLocalVideo(): void {
   streamRetries = 0;
   usingMem = false;
   memSrcInUse = "";
+  resetStreamStallWatch();
   playerActive = false;
 
   hideAutoplay();
@@ -952,6 +1033,8 @@ videoEl.addEventListener("loadedmetadata", () => {
 });
 
 videoEl.addEventListener("timeupdate", () => {
+  noteStreamProgress();
+
   const current = absoluteTime();
   if (!Number.isFinite(current)) return;
 
@@ -969,12 +1052,17 @@ videoEl.addEventListener("timeupdate", () => {
   }
 });
 
+// Si el flujo se queda sin datos, el vigilante recarga desde la posición.
+videoEl.addEventListener("waiting", scheduleStreamStallWatch);
+videoEl.addEventListener("stalled", scheduleStreamStallWatch);
+
 videoEl.addEventListener("play", () => {
   streamRetries = 0;
   updatePlayPause(false);
 });
 
 videoEl.addEventListener("pause", () => {
+  clearStreamStallWatch();
   updatePlayPause(true);
   const current = absoluteTime();
   if (currentVideo && pendingSeekSeconds === null && Number.isFinite(current)) {
@@ -983,6 +1071,7 @@ videoEl.addEventListener("pause", () => {
 });
 
 videoEl.addEventListener("ended", () => {
+  clearStreamStallWatch();
   if (!currentVideo) return;
   const ended = { animeId: currentVideo.animeId, episodeId: currentVideo.episodeId };
   clearProgress(ended.animeId, ended.episodeId);
@@ -991,6 +1080,7 @@ videoEl.addEventListener("ended", () => {
 });
 
 videoEl.addEventListener("error", () => {
+  clearStreamStallWatch();
   if (!currentVideo) return;
 
   const code = videoEl.error?.code;
