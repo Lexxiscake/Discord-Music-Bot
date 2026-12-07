@@ -685,6 +685,159 @@ body.gif-full .gif-hint {
   color: var(--danger);
 }
 
+.video-actions {
+  display: flex;
+  gap: 0.5rem;
+}
+
+.video-actions .primary {
+  flex: 1;
+}
+
+.secondary {
+  flex: 1;
+  border: 1px solid var(--line);
+  border-radius: 0.7rem;
+  padding: 0.75rem 1rem;
+  background: var(--panel);
+  color: var(--text);
+  font: inherit;
+  font-weight: 600;
+}
+
+.secondary:hover {
+  background: var(--panel-2);
+}
+
+/* ---- Cola de vídeos ---- */
+
+.queue {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  margin-top: 0.2rem;
+  padding-top: 0.8rem;
+  border-top: 1px solid var(--line);
+}
+
+.queue-head {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+}
+
+.queue-head h3 {
+  margin: 0;
+  font-size: 0.85rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--dim);
+}
+
+.queue-head .count {
+  flex: 1;
+}
+
+.queue-clear {
+  border: 0;
+  background: transparent;
+  color: var(--dim);
+  font: inherit;
+  font-size: 0.74rem;
+  padding: 0.2rem 0.4rem;
+  border-radius: 0.4rem;
+}
+
+.queue-clear:hover:not(:disabled) {
+  background: var(--panel-2);
+  color: var(--text);
+}
+
+.queue-clear:disabled {
+  opacity: 0.35;
+}
+
+.queue-empty {
+  margin: 0;
+  font-size: 0.75rem;
+  color: rgba(255, 255, 255, 0.32);
+}
+
+.queue-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  max-height: 15rem;
+  overflow-y: auto;
+}
+
+.queue-item {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 0.6rem;
+  padding: 0.15rem 0.3rem 0.15rem 0.5rem;
+}
+
+.queue-num {
+  width: 1.2rem;
+  flex: 0 0 auto;
+  font-size: 0.72rem;
+  color: rgba(255, 255, 255, 0.3);
+  text-align: right;
+}
+
+.queue-play {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.1rem;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  padding: 0.4rem 0.2rem;
+}
+
+.queue-title {
+  max-width: 100%;
+  font-size: 0.82rem;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.queue-meta {
+  font-size: 0.66rem;
+  color: rgba(255, 255, 255, 0.3);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+
+.queue-remove {
+  flex: 0 0 auto;
+  width: 1.8rem;
+  height: 1.8rem;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--dim);
+  line-height: 1;
+}
+
+.queue-remove:hover {
+  background: var(--panel-2);
+  color: var(--danger);
+}
+
 /* ---- YouTube ---- */
 
 .yt-player {

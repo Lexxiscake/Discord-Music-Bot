@@ -59,7 +59,17 @@ type ServerMessage =
   | { type: "library"; animes?: PublicAnime[] }
   | VideoStatePayload
   | { type: "videoStop" }
-  | { type: "videoError"; message?: string; externalUrl?: string | null };
+  | { type: "videoError"; message?: string; externalUrl?: string | null }
+  | { type: "queue"; items?: QueueItemPayload[] }
+  | { type: "queueError"; message?: string };
+
+interface QueueItemPayload {
+  id: string;
+  sourceType: "youtube" | "direct";
+  videoId?: string | null;
+  title: string;
+  mode?: "stream" | "download";
+}
 
 // ─────────────────────────────────────────────
 // ELEMENTOS
@@ -111,6 +121,11 @@ const videoModeEl = el<HTMLDivElement>("#video-mode");
 const videoUrlEl = el<HTMLInputElement>("#video-url");
 const videoUrlLabelEl = el<HTMLLabelElement>("#video-url-label");
 const openVideoBtn = el<HTMLButtonElement>("#btn-open-video");
+const queueAddBtn = el<HTMLButtonElement>("#btn-queue-add");
+const queueClearBtn = el<HTMLButtonElement>("#btn-queue-clear");
+const queueListEl = el<HTMLOListElement>("#queue-list");
+const queueCountEl = el<HTMLSpanElement>("#queue-count");
+const queueEmptyEl = el<HTMLParagraphElement>("#queue-empty");
 const videoHintEl = el<HTMLParagraphElement>("#video-hint");
 const videoErrorEl = el<HTMLParagraphElement>("#video-error");
 
@@ -174,6 +189,9 @@ let playerMode: PlayerMode = "local";
 // Pestaña de menú y origen del vídeo
 let videoSource: "youtube" | "direct" = "youtube";
 let youtubeMode: "stream" | "download" | "iframe" = "stream";
+
+// Cola de vídeos del guild (la manda el servidor).
+let queueItems: QueueItemPayload[] = [];
 
 let socket: WebSocket | null = null;
 let reconnectTimer: number | null = null;
@@ -1316,6 +1334,108 @@ function clearVideoError(): void {
   videoErrorEl.textContent = "";
 }
 
+// ─────────────────────────────────────────────
+// COLA DE VÍDEOS
+// ─────────────────────────────────────────────
+
+function renderQueue(): void {
+  queueListEl.replaceChildren();
+  queueCountEl.textContent = queueItems.length
+    ? `${queueItems.length} vídeo${queueItems.length === 1 ? "" : "s"}`
+    : "";
+  queueEmptyEl.classList.toggle("hidden", queueItems.length > 0);
+  queueClearBtn.disabled = queueItems.length === 0;
+
+  queueItems.forEach((item, index) => {
+    const li = document.createElement("li");
+    li.className = "queue-item";
+
+    const num = document.createElement("span");
+    num.className = "queue-num";
+    num.textContent = String(index + 1);
+
+    const playBtn = document.createElement("button");
+    playBtn.type = "button";
+    playBtn.className = "queue-play";
+    playBtn.title = "Reproducir ahora";
+
+    const title = document.createElement("span");
+    title.className = "queue-title";
+    title.textContent = item.title || "Vídeo";
+
+    const meta = document.createElement("span");
+    meta.className = "queue-meta";
+    meta.textContent = item.sourceType === "youtube" ? "YouTube" : "Directo";
+
+    playBtn.append(title, meta);
+    playBtn.addEventListener("click", () => {
+      clearVideoError();
+      send({ type: "queuePlay", queueId: item.id });
+    });
+
+    const removeBtn = document.createElement("button");
+    removeBtn.type = "button";
+    removeBtn.className = "queue-remove";
+    removeBtn.textContent = "✕";
+    removeBtn.title = "Quitar de la cola";
+    removeBtn.setAttribute("aria-label", `Quitar ${item.title || "vídeo"}`);
+    removeBtn.addEventListener("click", () => {
+      send({ type: "queueRemove", queueId: item.id });
+    });
+
+    li.append(num, playBtn, removeBtn);
+    queueListEl.appendChild(li);
+  });
+}
+
+function addVideoToQueue(): void {
+  const raw = videoUrlEl.value.trim();
+
+  if (!raw) {
+    showVideoError("Pega una URL.");
+    return;
+  }
+
+  clearVideoError();
+
+  if (videoSource === "youtube") {
+    const id = extractYoutubeId(raw);
+    if (!id) {
+      showVideoError("No reconozco una URL/ID de YouTube.");
+      return;
+    }
+
+    if (youtubeMode === "iframe") {
+      showVideoError(
+        "La cola no está disponible en modo Iframe. Usa Rápido o Calidad."
+      );
+      return;
+    }
+
+    send({
+      type: "queueAdd",
+      sourceType: "youtube",
+      url: raw,
+      playMode: youtubeMode,
+    });
+    videoUrlEl.value = "";
+    return;
+  }
+
+  if (!isDirectVideoUrl(raw)) {
+    showVideoError("Necesito una URL directa a MP4/WebM (https://…) o /media/…");
+    return;
+  }
+
+  send({
+    type: "queueAdd",
+    sourceType: "direct",
+    src: raw,
+    title: titleFromUrl(raw),
+  });
+  videoUrlEl.value = "";
+}
+
 // extractYoutubeId vive en `./youtube-player` (watch?v=, youtu.be, shorts,
 // embed, youtube-nocookie, `/.proxy/youtube/embed/...`, ID pelado).
 
@@ -1420,6 +1540,11 @@ modeStreamBtn.addEventListener("click", () => setYoutubeMode("stream"));
 modeDownloadBtn.addEventListener("click", () => setYoutubeMode("download"));
 modeIframeBtn.addEventListener("click", () => setYoutubeMode("iframe"));
 openVideoBtn.addEventListener("click", startVideoFromInput);
+queueAddBtn.addEventListener("click", addVideoToQueue);
+queueClearBtn.addEventListener("click", () => {
+  clearVideoError();
+  send({ type: "queueClear" });
+});
 
 videoUrlEl.addEventListener("keydown", (event) => {
   if (event.key === "Enter") {
@@ -1522,6 +1647,16 @@ function handleMessage(raw: string): void {
     case "video":
       applyVideoState(message);
       break;
+    case "queue":
+      if (Array.isArray(message.items)) {
+        queueItems = message.items;
+        renderQueue();
+      }
+      break;
+    case "queueError":
+      setActiveTab("video");
+      showVideoError(message.message || "No se pudo actualizar la cola.");
+      break;
     case "videoStop":
       stopLocalVideo();
       break;
@@ -1588,6 +1723,7 @@ async function main(): Promise<void> {
   setActiveTab("anime");
   setVideoSource("youtube");
   setYoutubeMode("stream");
+  renderQueue();
   setStatus("Conectando con Discord…");
 
   const clientId = await resolveClientId();

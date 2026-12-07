@@ -42,6 +42,21 @@ export interface ActivityShowPayload {
 /** Estado autoritativo del vídeo de un guild. */
 type VideoSourceType = "local" | "direct" | "youtube";
 
+/**
+ * Elemento de la cola de vídeos (YouTube o vídeo directo). La cola es por
+ * guild y vive en el servidor: todos los clientes ven la misma y sobrevive
+ * a que alguien cierre o recargue la Actividad.
+ */
+interface QueueItem {
+  id: string;
+  sourceType: "youtube" | "direct";
+  videoId?: string;
+  src: string;
+  title: string;
+  /** YouTube: "stream" (rápido) o "download" (calidad). */
+  mode: "stream" | "download";
+}
+
 interface VideoState {
   sourceType: VideoSourceType;
   animeId: string;
@@ -96,6 +111,8 @@ interface ClientMessage {
   codec?: string;
   /** videoCodecFailed: ruta actual (`mem`|`stream`|`download`). */
   route?: "mem" | "stream" | "download";
+  /** Cola: id del elemento que se quiere quitar o reproducir. */
+  queueId?: string;
 }
 
 const DEFAULT_PORT = 3000;
@@ -105,7 +122,10 @@ let localBaseUrl = `http://127.0.0.1:${DEFAULT_PORT}`;
 const clients = new Map<string, Set<WebSocket>>();
 const gifStates = new Map<string, ActivityShowPayload>();
 const videoStates = new Map<string, VideoState>();
+const videoQueues = new Map<string, QueueItem[]>();
 const youtubeSubs = new Map<string, () => void>();
+/** Títulos de YouTube ya resueltos (oEmbed), para no repetir peticiones. */
+const youtubeTitleCache = new Map<string, string>();
 
 // Fallback de códec por guild (memoria; TTL 30 min).
 const CODEC_TTL_MS = 30 * 60_000;
@@ -380,6 +400,62 @@ function titleFromUrl(raw: string): string {
     return last.replace(/\.[a-z0-9]+$/i, "").replace(/[_-]+/g, " ") || url.hostname;
   } catch {
     return raw.slice(0, 80);
+  }
+}
+
+// ─────────────────────────────────────────────
+// COLA DE VÍDEOS (por guild)
+// ─────────────────────────────────────────────
+
+const MAX_QUEUE_ITEMS = 100;
+
+function newQueueId(): string {
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function publicQueuePayload(guildId: string) {
+  const items = videoQueues.get(guildId) ?? [];
+  return {
+    type: "queue" as const,
+    items: items.map((item) => ({
+      id: item.id,
+      sourceType: item.sourceType,
+      videoId: item.videoId ?? null,
+      title: item.title,
+      mode: item.mode,
+    })),
+  };
+}
+
+function broadcastQueue(guildId: string): void {
+  broadcast(guildId, publicQueuePayload(guildId));
+}
+
+/**
+ * Título de un vídeo de YouTube vía oEmbed (ligero, sin cookies ni yt-dlp).
+ * Si falla, el elemento se queda con el ID como título.
+ */
+async function fetchYoutubeTitle(videoId: string): Promise<string | null> {
+  const cached = youtubeTitleCache.get(videoId);
+  if (cached) return cached;
+
+  try {
+    const target = encodeURIComponent(`https://www.youtube.com/watch?v=${videoId}`);
+    const res = await fetch(
+      `https://www.youtube.com/oembed?url=${target}&format=json`,
+      { headers: YOUTUBE_DEFAULT_HEADERS, signal: AbortSignal.timeout(6_000) }
+    );
+    if (!res.ok) return null;
+
+    const data = (await res.json()) as { title?: unknown };
+    const title =
+      typeof data.title === "string" ? data.title.trim().slice(0, 200) : "";
+    if (!title) return null;
+
+    youtubeTitleCache.set(videoId, title);
+    return title;
+  } catch {
+    return null;
   }
 }
 
@@ -741,8 +817,230 @@ async function startYoutubeFast(
   }
 }
 
+/** Crea el estado y arranca un vídeo de YouTube (Rápido o Calidad). */
+function playYoutubeVideo(
+  guildId: string,
+  videoId: string,
+  mode: "stream" | "download"
+): void {
+  const now = Date.now();
+  detachYoutube(guildId);
+
+  if (mode === "download") {
+    const state: VideoState = {
+      sourceType: "youtube",
+      animeId: "video-youtube",
+      episodeId: videoId,
+      animeTitle: "YouTube",
+      episodeTitle: "Preparando vídeo…",
+      src: `/yt/${videoId}`,
+      positionMs: 0,
+      paused: true,
+      startedAt: now,
+      preparing: true,
+      progress: 0,
+      preparingLabel: "Descargando vídeo…",
+      externalUrl: youtubeExternalUrl(videoId),
+    };
+
+    videoStates.set(guildId, state);
+    console.log(`[Activity] YouTube en guild ${guildId}: ${videoId} (descarga)`);
+    broadcast(guildId, serializeVideo(state));
+    attachYoutube(guildId, videoId);
+    return;
+  }
+
+  // ── Rápido: si el vídeo cabe en RAM se sirve como MP4 normal; si no,
+  //    ffmpeg lo remuxea al vuelo (sin guardar nada). ──
+  const state: VideoState = {
+    sourceType: "youtube",
+    animeId: "video-youtube",
+    episodeId: videoId,
+    animeTitle: "YouTube",
+    episodeTitle: youtubeTitleCache.get(videoId) ?? "Cargando vídeo…",
+    src: "",
+    positionMs: 0,
+    paused: false,
+    startedAt: now,
+    preparing: true,
+    progress: 0,
+    preparingLabel: "Cargando vídeo…",
+    externalUrl: youtubeExternalUrl(videoId),
+  };
+
+  videoStates.set(guildId, state);
+  console.log(`[Activity] YouTube en guild ${guildId}: ${videoId} (rápido)`);
+  broadcast(guildId, serializeVideo(state));
+
+  void startYoutubeFast(guildId, videoId);
+}
+
+/** Crea el estado y arranca un vídeo directo (MP4/WebM o /media/...). */
+function playDirectVideo(guildId: string, src: string, title: string): void {
+  const state: VideoState = {
+    sourceType: "direct",
+    animeId: "video-direct",
+    episodeId: src,
+    animeTitle: "Vídeo",
+    episodeTitle: title,
+    src,
+    positionMs: 0,
+    paused: false,
+    startedAt: Date.now(),
+  };
+
+  videoStates.set(guildId, state);
+  console.log(`[Activity] Vídeo directo en guild ${guildId}: ${title}`);
+  broadcast(guildId, serializeVideo(state));
+}
+
+/** Quita un elemento de la cola y lo reproduce. */
+function playQueueItem(guildId: string, queueId: string): boolean {
+  const items = videoQueues.get(guildId);
+  if (!items) return false;
+
+  const index = items.findIndex((item) => item.id === queueId);
+  if (index < 0) return false;
+
+  const [item] = items.splice(index, 1);
+  if (items.length === 0) videoQueues.delete(guildId);
+  broadcastQueue(guildId);
+
+  if (item.sourceType === "youtube" && item.videoId) {
+    playYoutubeVideo(guildId, item.videoId, item.mode);
+  } else {
+    playDirectVideo(guildId, item.src, item.title);
+  }
+
+  return true;
+}
+
+/** Pasa al primer vídeo de la cola. `false` si la cola está vacía. */
+function advanceQueue(guildId: string): boolean {
+  const first = videoQueues.get(guildId)?.[0];
+  return first ? playQueueItem(guildId, first.id) : false;
+}
+
 function handleVideoMessage(guildId: string, ws: WebSocket, message: ClientMessage): void {
   const type = message.type;
+
+  // ── Cola de vídeos ──
+  if (type === "queueAdd") {
+    const sourceType: "youtube" | "direct" =
+      message.sourceType === "direct" ? "direct" : "youtube";
+    const raw = String(message.url ?? message.src ?? "").trim();
+
+    if (!raw) {
+      sendJson(ws, { type: "queueError", message: "Pega una URL." });
+      return;
+    }
+
+    const items = videoQueues.get(guildId) ?? [];
+    if (items.length >= MAX_QUEUE_ITEMS) {
+      sendJson(ws, {
+        type: "queueError",
+        message: `La cola está llena (máximo ${MAX_QUEUE_ITEMS} vídeos).`,
+      });
+      return;
+    }
+
+    let item: QueueItem;
+
+    if (sourceType === "youtube") {
+      const videoId = extractYoutubeId(raw);
+      if (!videoId || !isValidYoutubeId(videoId)) {
+        sendJson(ws, {
+          type: "queueError",
+          message: "No reconozco una URL/ID de YouTube.",
+        });
+        return;
+      }
+
+      const requested = String(message.title ?? "").trim().slice(0, 200);
+      item = {
+        id: newQueueId(),
+        sourceType: "youtube",
+        videoId,
+        src: youtubeExternalUrl(videoId),
+        title:
+          requested ||
+          youtubeTitleCache.get(videoId) ||
+          `YouTube · ${videoId}`,
+        mode: message.playMode === "download" ? "download" : "stream",
+      };
+    } else {
+      if (!isDirectVideoUrl(raw)) {
+        sendJson(ws, {
+          type: "queueError",
+          message: "Necesito una URL directa a MP4/WebM (https://…) o /media/…",
+        });
+        return;
+      }
+
+      const requested = String(message.title ?? "").trim().slice(0, 200);
+      item = {
+        id: newQueueId(),
+        sourceType: "direct",
+        src: raw,
+        title: requested || titleFromUrl(raw),
+        mode: "stream",
+      };
+    }
+
+    items.push(item);
+    videoQueues.set(guildId, items);
+    console.log(`[Activity] Cola en guild ${guildId}: + ${item.title} (${items.length})`);
+    broadcastQueue(guildId);
+
+    // El título real llega después; mientras tanto se muestra el ID.
+    if (item.sourceType === "youtube" && item.videoId && !youtubeTitleCache.has(item.videoId)) {
+      const videoId = item.videoId;
+      void fetchYoutubeTitle(videoId).then((title) => {
+        if (!title) return;
+        const target = videoQueues.get(guildId)?.find((entry) => entry.id === item.id);
+        if (!target) return;
+        target.title = title;
+        broadcastQueue(guildId);
+      });
+    }
+
+    // Si no hay nada reproduciéndose, el primer vídeo de la cola empieza solo.
+    if (!videoStates.has(guildId)) {
+      playQueueItem(guildId, item.id);
+    }
+    return;
+  }
+
+  if (type === "queueRemove") {
+    const queueId = String(message.queueId ?? "");
+    const items = videoQueues.get(guildId);
+    if (!items) return;
+
+    const index = items.findIndex((item) => item.id === queueId);
+    if (index < 0) return;
+
+    items.splice(index, 1);
+    if (items.length === 0) videoQueues.delete(guildId);
+    broadcastQueue(guildId);
+    return;
+  }
+
+  if (type === "queuePlay") {
+    const queueId = String(message.queueId ?? "");
+    if (!playQueueItem(guildId, queueId)) {
+      sendJson(ws, {
+        type: "queueError",
+        message: "Ese vídeo ya no está en la cola.",
+      });
+    }
+    return;
+  }
+
+  if (type === "queueClear") {
+    videoQueues.delete(guildId);
+    broadcastQueue(guildId);
+    return;
+  }
 
   // ── Fallback de códec: no reintenta el mismo archivo; prueba siguiente. ──
   if (type === "videoCodecFailed") {
@@ -852,63 +1150,11 @@ function handleVideoMessage(guildId: string, ws: WebSocket, message: ClientMessa
         return;
       }
 
-      const mode = message.playMode === "download" ? "download" : "stream";
-
-      if (mode === "download") {
-        detachYoutube(guildId);
-
-        const state: VideoState = {
-          sourceType: "youtube",
-          animeId: "video-youtube",
-          episodeId: videoId,
-          animeTitle: "YouTube",
-          episodeTitle: "Preparando vídeo…",
-          src: `/yt/${videoId}`,
-          positionMs: 0,
-          paused: true,
-          startedAt: now,
-          preparing: true,
-          progress: 0,
-          preparingLabel: "Descargando vídeo…",
-          externalUrl: `https://www.youtube.com/watch?v=${videoId}`,
-        };
-
-        videoStates.set(guildId, state);
-        console.log(
-          `[Activity] YouTube en guild ${guildId}: ${videoId} (descarga)`
-        );
-        broadcast(guildId, serializeVideo(state));
-        attachYoutube(guildId, videoId);
-        return;
-      }
-
-      // ── Rápido: si el vídeo cabe en RAM se sirve como MP4 normal; si no,
-      //    ffmpeg lo remuxea al vuelo (sin guardar nada). ──
-      detachYoutube(guildId);
-
-      const state: VideoState = {
-        sourceType: "youtube",
-        animeId: "video-youtube",
-        episodeId: videoId,
-        animeTitle: "YouTube",
-        episodeTitle: "Cargando vídeo…",
-        src: "",
-        positionMs: 0,
-        paused: false,
-        startedAt: now,
-        preparing: true,
-        progress: 0,
-        preparingLabel: "Cargando vídeo…",
-        externalUrl: `https://www.youtube.com/watch?v=${videoId}`,
-      };
-
-      videoStates.set(guildId, state);
-      console.log(
-        `[Activity] YouTube en guild ${guildId}: ${videoId} (rápido)`
+      playYoutubeVideo(
+        guildId,
+        videoId,
+        message.playMode === "download" ? "download" : "stream"
       );
-      broadcast(guildId, serializeVideo(state));
-
-      void startYoutubeFast(guildId, videoId);
       return;
     }
 
@@ -924,21 +1170,7 @@ function handleVideoMessage(guildId: string, ws: WebSocket, message: ClientMessa
       }
 
       const title = String(message.title ?? "").trim() || titleFromUrl(src);
-      const state: VideoState = {
-        sourceType: "direct",
-        animeId: "video-direct",
-        episodeId: src,
-        animeTitle: "Vídeo",
-        episodeTitle: title,
-        src,
-        positionMs: clampPosition(message.positionMs),
-        paused: false,
-        startedAt: now,
-      };
-
-      videoStates.set(guildId, state);
-      console.log(`[Activity] Vídeo directo en guild ${guildId}: ${title}`);
-      broadcast(guildId, serializeVideo(state));
+      playDirectVideo(guildId, src, title);
       return;
     }
 
@@ -1015,6 +1247,12 @@ function handleVideoMessage(guildId: string, ws: WebSocket, message: ClientMessa
     }
 
     if (current.sourceType !== "local") {
+      // YouTube o vídeo directo: si hay cola, pasa al siguiente.
+      if (advanceQueue(guildId)) {
+        console.log(`[Activity] Siguiente de la cola en guild ${guildId}`);
+        return;
+      }
+
       videoStates.delete(guildId);
       console.log(`[Activity] Fin en guild ${guildId}`);
       broadcast(guildId, { type: "videoStop" });
@@ -1647,6 +1885,8 @@ export function startActivityServer(): void {
         sendJson(ws, { type: "videoStop" });
       }
 
+      sendJson(ws, publicQueuePayload(guildId));
+
       (ws as WebSocket & { isAlive?: boolean }).isAlive = true;
 
       ws.on("pong", () => {
@@ -1766,6 +2006,8 @@ export function stopActivityServer(): void {
     clients.clear();
     gifStates.clear();
     videoStates.clear();
+    videoQueues.clear();
+    youtubeTitleCache.clear();
     for (const guildId of [...youtubeSubs.keys()]) detachYoutube(guildId);
     socketServer?.close();
     httpServer?.close();

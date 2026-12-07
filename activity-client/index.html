@@ -111,7 +111,10 @@
             placeholder="https://www.youtube.com/watch?v=..."
           />
 
-          <button id="btn-open-video" class="primary" type="button">Reproducir</button>
+          <div class="video-actions">
+            <button id="btn-open-video" class="primary" type="button">Reproducir</button>
+            <button id="btn-queue-add" class="secondary" type="button">＋ Añadir a la cola</button>
+          </div>
 
           <p id="video-hint" class="video-hint">
             YouTube se reproduce dentro de la Actividad. Rápido no descarga nada;
@@ -119,6 +122,18 @@
             edad o con DRM no se pueden reproducir.
           </p>
           <p id="video-error" class="video-error" role="alert"></p>
+
+          <section id="video-queue" class="queue" aria-label="Cola de vídeos">
+            <div class="queue-head">
+              <h3>Cola de reproducción</h3>
+              <span id="queue-count" class="count"></span>
+              <button id="btn-queue-clear" class="queue-clear" type="button">Vaciar</button>
+            </div>
+            <p id="queue-empty" class="queue-empty">
+              La cola está vacía. Añade vídeos con “＋ Añadir a la cola”.
+            </p>
+            <ol id="queue-list" class="queue-list"></ol>
+          </section>
         </div>
 
         <p class="hint">Esperando la canción especial…</p>
