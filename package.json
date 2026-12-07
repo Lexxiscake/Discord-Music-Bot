@@ -9,6 +9,7 @@
     "start": "node dist/index.js",
     "typecheck": "tsc --noEmit",
     "deploy": "ts-node src/deploy-commands.ts",
+    "deploy:global": "ts-node src/deploy-commands.ts --global",
     "spotify-auth": "ts-node src/spotify-auth.ts",
     "activity:build": "npm --prefix activity-client run build",
     "activity:dev": "npm --prefix activity-client run dev"

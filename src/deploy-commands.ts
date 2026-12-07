@@ -64,7 +64,13 @@ const rest = new REST({ version: "10" }).setToken(process.env.DISCORD_TOKEN!);
 
 async function deployCommands() {
   try {
-    const guildId = process.env.GUILD_ID?.trim();
+    const forceGlobal =
+      process.argv.includes("--global") ||
+      ["1", "true", "yes"].includes(
+        String(process.env.DEPLOY_GLOBAL ?? "").trim().toLowerCase()
+      );
+
+    const guildId = forceGlobal ? "" : process.env.GUILD_ID?.trim();
     const route   = guildId
       ? Routes.applicationGuildCommands(process.env.CLIENT_ID!, guildId)
       : Routes.applicationCommands(process.env.CLIENT_ID!);
@@ -75,7 +81,28 @@ async function deployCommands() {
         : "🔄 Registrando comandos slash globales (puede tardar hasta 1 hora)..."
     );
 
-    await rest.put(route, { body: commands });
+    // Discord no permite que una actualización masiva de comandos globales
+    // elimine el comando Entry Point de la Activity (type 4). Hay que
+    // reenviarlo tal cual dentro del propio PUT.
+    let body: unknown[] = commands;
+
+    if (!guildId) {
+      const existing = (await rest.get(route)) as Array<{ type?: number }>;
+      const entryPoints = existing.filter((cmd) => cmd.type === 4);
+
+      if (entryPoints.length > 0) {
+        body = [...entryPoints, ...commands];
+        console.log(
+          `   (conservando ${entryPoints.length} comando(s) Entry Point de la Activity)`
+        );
+      } else {
+        console.warn(
+          "   ⚠️ No se encontró el comando Entry Point; si la Activity está activada, Discord puede rechazar la actualización."
+        );
+      }
+    }
+
+    await rest.put(route, { body });
 
     console.log(
       "✅ Comandos registrados:\n" +
