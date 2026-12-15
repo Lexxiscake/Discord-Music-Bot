@@ -8,8 +8,8 @@
 //
 // Dentro de una Actividad de Discord, el iframe debe servirse por el proxy
 // de la Activity: `/.proxy/youtube/embed/VIDEO_ID` (o youtube-nocookie), y
-// `patchUrlMappings` reescribe las URLs. Los episodios del anime NO pasan por
-// aquí: siguen usando `<video>` con `/media/...`.
+// `patchUrlMappings` reescribe las URLs. Los vídeos servidos por el bot no
+// pasan por aquí: usan `<video>` con `/yt*`.
 //
 // Ver URL Mappings que hay que poner en el Developer Portal en el README /
 // respuesta; aquí se reflejan los `prefix` para `patchUrlMappings`.

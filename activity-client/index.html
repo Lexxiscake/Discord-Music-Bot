@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Aiko · Anime</title>
+    <title>Aiko · Vídeo</title>
     <style>
       html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #000; color: #fff; }
       #app { position: fixed; inset: 0; background: #000; }
@@ -25,7 +25,6 @@
         ></iframe>
 
         <div class="player-top">
-          <button id="btn-library" class="pill" type="button">☰ Anime</button>
           <div id="player-title" class="player-title"></div>
           <button
             id="btn-skip-video"
@@ -102,31 +101,16 @@
         </div>
       </section>
 
-      <!-- ── Inicio / biblioteca ── -->
+      <!-- ── Inicio ── -->
       <section id="home">
         <header class="home-header">
           <div>
             <h1>Aiko</h1>
             <p id="status" class="status">Conectando…</p>
           </div>
-          <button id="btn-refresh" class="ghost" type="button" title="Recargar biblioteca">⟳</button>
         </header>
 
-        <div id="tabs" class="tabs" role="tablist" aria-label="Sección">
-          <button id="tab-anime" class="tab active" type="button" role="tab" aria-selected="true" aria-controls="anime-pane">Anime</button>
-          <button id="tab-video" class="tab" type="button" role="tab" aria-selected="false" aria-controls="video-pane">Vídeo</button>
-        </div>
-
-        <div id="anime-pane" class="anime-pane" role="tabpanel">
-          <div class="library-head">
-            <h2>Anime</h2>
-            <span id="library-count" class="count"></span>
-          </div>
-
-          <div id="library" class="library"></div>
-        </div>
-
-        <div id="video-pane" class="video-pane hidden" role="tabpanel">
+        <div id="video-pane" class="video-pane">
           <div id="video-source" class="seg" role="group" aria-label="Tipo de vídeo">
             <button id="src-youtube" class="seg-btn active" type="button" aria-pressed="true">YouTube</button>
             <button id="src-direct" class="seg-btn" type="button" aria-pressed="false">Vídeo directo</button>
@@ -175,15 +159,6 @@
 
         <p class="hint">Esperando la canción especial…</p>
       </section>
-
-      <!-- ── Cajón de biblioteca sobre el vídeo ── -->
-      <aside id="drawer" class="drawer hidden">
-        <div class="drawer-head">
-          <h2>Anime</h2>
-          <button id="btn-close-drawer" class="ghost" type="button">✕</button>
-        </div>
-        <div id="drawer-library" class="library"></div>
-      </aside>
 
       <!-- ── GIF a pantalla completa (sin vídeo) ── -->
       <img id="gif" alt="Ardilla volando" />

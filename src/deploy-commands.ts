@@ -2,8 +2,12 @@ import dotenv from "dotenv";
 dotenv.config();
 
 import { REST, Routes, SlashCommandBuilder } from "discord.js";
+import { socialCommandDefinitions } from "./social/definitions";
+import { helpCommandDefinition } from "./help/help";
+import { panelCommandDefinition } from "./music/panelDefinition";
+import { clipCommandDefinition } from "./music/clip";
 
-const commands = [
+const musicCommands = [
   new SlashCommandBuilder()
     .setName("ping")
     .setDescription("Comprueba si el bot responde"),
@@ -59,6 +63,14 @@ const commands = [
     .setDescription("Activa o desactiva el loop infinito 🔁"),
 
 ].map((cmd) => cmd.toJSON());
+
+const commands = [
+  ...musicCommands,
+  ...socialCommandDefinitions,
+  helpCommandDefinition,
+  panelCommandDefinition,
+  clipCommandDefinition,
+];
 
 const rest = new REST({ version: "10" }).setToken(process.env.DISCORD_TOKEN!);
 

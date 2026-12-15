@@ -1,19 +1,27 @@
 // ─────────────────────────────────────────────
 // SERVIDOR DE LA ACTIVIDAD (Embedded App)
 // ─────────────────────────────────────────────
-// Express sirve el frontend compilado en /public, el GIF y los vídeos
-// locales de ANIME_DIR. WebSocket en /ws?guild=ID mantiene el estado por
-// servidor: GIF (canción especial) y vídeo (anime) son estados INDEPENDIENTES.
+// Express sirve el frontend compilado en /public y el GIF especial. El
+// WebSocket autenticado en /ws?session=... mantiene el estado por servidor:
+// GIF (canción especial) y vídeo (YouTube/directo) son estados INDEPENDIENTES.
+//
+// Seguridad: sesión firmada corta emitida tras verificar la Activity con
+// Discord (ver ./auth.ts), token temporal para medios, validación y
+// rate limiting, anti-SSRF, y escucha solo en 127.0.0.1.
 //
 // Este servidor vive dentro del mismo proceso que el bot. Un fallo aquí
 // NUNCA debe tumbar la reproducción de música: todas las funciones públicas
 // capturan sus propios errores.
 
-import express from "express";
+import express, {
+  type NextFunction,
+  type Request,
+  type Response as ExpressResponse,
+} from "express";
 import http from "http";
 import path from "path";
+import crypto from "crypto";
 import { WebSocketServer, WebSocket } from "ws";
-import { getEpisode, publicLibrary, scanLibrary } from "./media";
 import {
   YOUTUBE_DEFAULT_HEADERS,
   getBufferedYoutube,
@@ -24,6 +32,7 @@ import {
   preferredCodecs,
   probeActualCodec,
   resolveStreamSources,
+  setInternalAuthToken,
   spawnStreamProcess,
   youtubeFile,
   youtubeStatus,
@@ -31,6 +40,18 @@ import {
   type StreamSources,
   type YoutubeJob,
 } from "./youtube";
+import {
+  ActivityAuthError,
+  createActivitySession,
+  issueMediaToken,
+  verifyActivityToken,
+  type ActivitySession,
+} from "./auth";
+import {
+  SlidingWindowRateLimiter,
+  isPublicHttpUrl,
+  safeEqual,
+} from "./security";
 
 export interface ActivityShowPayload {
   /** Ruta pública del GIF, p. ej. "/ardilla.gif". */
@@ -40,7 +61,7 @@ export interface ActivityShowPayload {
 }
 
 /** Estado autoritativo del vídeo de un guild. */
-type VideoSourceType = "local" | "direct" | "youtube";
+type VideoSourceType = "direct" | "youtube";
 
 /**
  * Elemento de la cola de vídeos (YouTube o vídeo directo). La cola es por
@@ -59,10 +80,12 @@ interface QueueItem {
 
 interface VideoState {
   sourceType: VideoSourceType;
-  animeId: string;
-  episodeId: string;
-  animeTitle: string;
-  episodeTitle: string;
+  /** Identificador estable: ID de YouTube o URL del vídeo directo. */
+  sourceId: string;
+  /** Título visible en el reproductor. */
+  title: string;
+  /** YouTube: ID del vídeo (para reintentos de códec y enlaces externos). */
+  youtubeId?: string;
   src: string;
   /** Posición (ms) en el momento de `startedAt` o de la última pausa/seek. */
   positionMs: number;
@@ -98,8 +121,8 @@ interface VideoState {
 interface ClientMessage {
   type?: string;
   sourceType?: VideoSourceType;
-  animeId?: string;
-  episodeId?: string;
+  /** videoEnded: identificador de la fuente que terminó. */
+  sourceId?: string;
   positionMs?: number;
   src?: string;
   url?: string;
@@ -118,6 +141,74 @@ interface ClientMessage {
 const DEFAULT_PORT = 3000;
 /** Base local que usa ffmpeg para leer de /yt-raw (se fija al arrancar). */
 let localBaseUrl = `http://127.0.0.1:${DEFAULT_PORT}`;
+/** Secreto de arranque para que ffmpeg pueda leer /yt-raw sin sesión de usuario. */
+let internalRequestToken = "";
+
+// ─────────────────────────────────────────────
+// VALIDACIÓN DE MENSAJES DEL WEBSOCKET
+// ─────────────────────────────────────────────
+// Todo lo que llega del cliente se considera hostil: se limita el tipo, el
+// tamaño de cada campo y el rango de los números antes de tocar el estado.
+
+const MESSAGE_TYPES = new Set([
+  "queueAdd",
+  "queueRemove",
+  "queuePlay",
+  "queueClear",
+  "videoCodecFailed",
+  "videoPlay",
+  "videoPause",
+  "videoResume",
+  "videoSeek",
+  "videoSkip",
+  "videoEnded",
+  "videoStop",
+]);
+
+function boundedString(value: unknown, maxLength: number): string | undefined {
+  if (typeof value !== "string") return undefined;
+  return value.slice(0, maxLength);
+}
+
+function boundedNumber(value: unknown, max: number): number | undefined {
+  const num = Number(value);
+  if (!Number.isFinite(num) || num < 0) return undefined;
+  return Math.min(max, Math.round(num));
+}
+
+function sanitizeClientMessage(raw: unknown): ClientMessage | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+
+  const input = raw as Record<string, unknown>;
+  const type = input.type;
+  if (typeof type !== "string" || !MESSAGE_TYPES.has(type)) return null;
+
+  const message: ClientMessage = { type };
+
+  if (input.sourceType === "direct" || input.sourceType === "youtube") {
+    message.sourceType = input.sourceType;
+  }
+
+  if (input.playMode === "stream" || input.playMode === "download") {
+    message.playMode = input.playMode;
+  }
+
+  if (input.route === "mem" || input.route === "stream" || input.route === "download") {
+    message.route = input.route;
+  }
+
+  message.sourceId = boundedString(input.sourceId, 2048);
+  message.videoId = boundedString(input.videoId, 40);
+  message.queueId = boundedString(input.queueId, 80);
+  message.codec = boundedString(input.codec, 24);
+  message.title = boundedString(input.title, 200);
+  message.src = boundedString(input.src, 2048);
+  message.url = boundedString(input.url, 2048);
+  message.positionMs = boundedNumber(input.positionMs, 24 * 60 * 60 * 1000);
+
+  return message;
+}
+
 
 const clients = new Map<string, Set<WebSocket>>();
 const gifStates = new Map<string, ActivityShowPayload>();
@@ -271,11 +362,9 @@ function serializeVideo(state: VideoState) {
   return {
     type: "video" as const,
     sourceType: state.sourceType,
-    animeId: state.animeId,
-    episodeId: state.episodeId,
-    animeTitle: state.animeTitle,
-    episodeTitle: state.episodeTitle,
-    title: state.episodeTitle,
+    sourceId: state.sourceId,
+    title: state.title,
+    youtubeId: state.youtubeId ?? null,
     src: state.src,
     positionMs: currentPositionMs(state, now),
     paused: state.paused,
@@ -286,7 +375,7 @@ function serializeVideo(state: VideoState) {
     externalUrl: state.externalUrl ?? null,
     stream: state.stream ?? false,
     seekSeq: state.seekSeq ?? 0,
-    /** Códec que el servidor dice haber enviado (para Debug). */
+    /** Códec que el servidor dice haber enviado (para el fallback de códec). */
     codec: state.codec ?? null,
     requestedCodec: state.requestedCodec ?? null,
     memSrc: state.memSrc ?? null,
@@ -381,15 +470,8 @@ function isDirectVideoUrl(raw: string): boolean {
   // Una URL de YouTube no es un MP4/WebM directo: no se manda a `<video src>`.
   if (extractYoutubeId(value)) return false;
 
-  // Ruta ya servida por nuestro Express.
-  if (value.startsWith("/media/")) return true;
-
-  try {
-    const url = new URL(value);
-    return url.protocol === "https:" || url.protocol === "http:";
-  } catch {
-    return false;
-  }
+  // Anti-SSRF: solo http(s) público, nunca localhost/IP privada/intranet.
+  return isPublicHttpUrl(value);
 }
 
 function titleFromUrl(raw: string): string {
@@ -477,7 +559,7 @@ function detachYoutube(guildId: string): void {
 
 function onYoutubeJob(guildId: string, videoId: string, job: YoutubeJob): void {
   const state = videoStates.get(guildId);
-  if (!state || state.sourceType !== "youtube" || state.episodeId !== videoId) return;
+  if (!state || state.sourceType !== "youtube" || state.sourceId !== videoId) return;
 
   if (job.status === "error") {
     videoStates.delete(guildId);
@@ -505,7 +587,7 @@ function onYoutubeJob(guildId: string, videoId: string, job: YoutubeJob): void {
     state.paused = false;
     state.positionMs = 0;
     state.startedAt = Date.now();
-    if (job.title) state.episodeTitle = job.title;
+    if (job.title) state.title = job.title;
     if (job.durationMs) state.durationMs = job.durationMs;
 
     state.codec = job.codec || state.codec || "unknown";
@@ -524,7 +606,7 @@ function onYoutubeJob(guildId: string, videoId: string, job: YoutubeJob): void {
     markGuildCodecSuccess(guildId, state.codec);
 
     console.log(
-      `[Activity] YouTube listo en guild ${guildId}: ${state.episodeTitle}`
+      `[Activity] YouTube listo en guild ${guildId}: ${state.title}`
     );
     broadcast(guildId, serializeVideo(state));
     detachYoutube(guildId);
@@ -533,16 +615,16 @@ function onYoutubeJob(guildId: string, videoId: string, job: YoutubeJob): void {
 
   // Descargando/mezclando: se avisa como mucho cada 2 % para no saturar el WS.
   const progress = Math.round(job.progress);
-  const title = job.title || state.episodeTitle;
+  const title = job.title || state.title;
   const changed =
     state.preparing !== true ||
     Math.abs((state.progress ?? 0) - progress) >= 2 ||
-    state.episodeTitle !== title;
+    state.title !== title;
 
   state.preparing = true;
   state.paused = true;
   state.progress = progress;
-  state.episodeTitle = title;
+  state.title = title;
 
   if (changed) {
     broadcast(guildId, serializeVideo(state));
@@ -602,7 +684,7 @@ async function startYoutubeFast(
     const requestedCodec = ordered[0] ?? preferredCodecs()[0] ?? "av01";
 
     const preparingState = videoStates.get(guildId);
-    if (!preparingState || preparingState.episodeId !== videoId) return;
+    if (!preparingState || preparingState.sourceId !== videoId) return;
 
     // Fuentes y buffer arrancan en paralelo. No esperamos a yt-dlp para
     // decidir la ruta: el título/duración/códec llegan después y solo
@@ -628,7 +710,7 @@ async function startYoutubeFast(
       localBaseUrl,
       (percent) => {
         const current = videoStates.get(guildId);
-        if (!current || current.episodeId !== videoId || !current.preparing) {
+        if (!current || current.sourceId !== videoId || !current.preparing) {
           return;
         }
         current.progress = Math.max(0, Math.min(99, Math.round(percent)));
@@ -680,7 +762,7 @@ async function startYoutubeFast(
         .then((value) => {
           if (!value) return;
           const current = videoStates.get(guildId);
-          if (!current || current.episodeId !== videoId) return;
+          if (!current || current.sourceId !== videoId) return;
           current.memSrc = `/yt-mem/${videoId}?codec=${encodeURIComponent(
             requestedCodec
           )}`;
@@ -712,7 +794,7 @@ async function startYoutubeFast(
     );
 
     const current = videoStates.get(guildId);
-    if (!current || current.episodeId !== videoId) return;
+    if (!current || current.sourceId !== videoId) return;
 
     const actualCodec = bufferedVideo?.codec ?? requestedCodec;
 
@@ -722,7 +804,7 @@ async function startYoutubeFast(
       current.preparing = false;
       current.progress = 100;
       current.durationMs = bufferedVideo.durationMs || current.durationMs;
-      current.episodeTitle = bufferedVideo.title || current.episodeTitle;
+      current.title = bufferedVideo.title || current.title;
     } else {
       current.src = `/yt-stream/${videoId}?t=0&codec=${encodeURIComponent(requestedCodec)}`;
       current.stream = true;
@@ -755,8 +837,8 @@ async function startYoutubeFast(
       sourcesPromise
         .then((sources) => {
           const latest = videoStates.get(guildId);
-          if (latest && latest.episodeId === videoId) {
-            if (sources.title) latest.episodeTitle = sources.title;
+          if (latest && latest.sourceId === videoId) {
+            if (sources.title) latest.title = sources.title;
             if (sources.durationMs > 0) latest.durationMs = sources.durationMs;
             if (sources.codec && sources.codec !== "unknown") {
               latest.codec = sources.codec;
@@ -803,7 +885,7 @@ async function startYoutubeFast(
     );
   } catch (err) {
     const current = videoStates.get(guildId);
-    if (!current || current.episodeId !== videoId) return;
+    if (!current || current.sourceId !== videoId) return;
 
     videoStates.delete(guildId);
     console.warn(
@@ -829,10 +911,9 @@ function playYoutubeVideo(
   if (mode === "download") {
     const state: VideoState = {
       sourceType: "youtube",
-      animeId: "video-youtube",
-      episodeId: videoId,
-      animeTitle: "YouTube",
-      episodeTitle: "Preparando vídeo…",
+      sourceId: videoId,
+      youtubeId: videoId,
+      title: "Preparando vídeo…",
       src: `/yt/${videoId}`,
       positionMs: 0,
       paused: true,
@@ -854,10 +935,9 @@ function playYoutubeVideo(
   //    ffmpeg lo remuxea al vuelo (sin guardar nada). ──
   const state: VideoState = {
     sourceType: "youtube",
-    animeId: "video-youtube",
-    episodeId: videoId,
-    animeTitle: "YouTube",
-    episodeTitle: youtubeTitleCache.get(videoId) ?? "Cargando vídeo…",
+    sourceId: videoId,
+    youtubeId: videoId,
+    title: youtubeTitleCache.get(videoId) ?? "Cargando vídeo…",
     src: "",
     positionMs: 0,
     paused: false,
@@ -875,14 +955,12 @@ function playYoutubeVideo(
   void startYoutubeFast(guildId, videoId);
 }
 
-/** Crea el estado y arranca un vídeo directo (MP4/WebM o /media/...). */
+/** Crea el estado y arranca un vídeo directo (MP4/WebM por URL). */
 function playDirectVideo(guildId: string, src: string, title: string): void {
   const state: VideoState = {
     sourceType: "direct",
-    animeId: "video-direct",
-    episodeId: src,
-    animeTitle: "Vídeo",
-    episodeTitle: title,
+    sourceId: src,
+    title,
     src,
     positionMs: 0,
     paused: false,
@@ -972,7 +1050,7 @@ function handleVideoMessage(guildId: string, ws: WebSocket, message: ClientMessa
       if (!isDirectVideoUrl(raw)) {
         sendJson(ws, {
           type: "queueError",
-          message: "Necesito una URL directa a MP4/WebM (https://…) o /media/…",
+          message: "Necesito una URL directa a MP4/WebM (https://…).",
         });
         return;
       }
@@ -1045,12 +1123,12 @@ function handleVideoMessage(guildId: string, ws: WebSocket, message: ClientMessa
   // ── Fallback de códec: no reintenta el mismo archivo; prueba siguiente. ──
   if (type === "videoCodecFailed") {
     const current = videoStates.get(guildId);
-    const videoId = String(message.videoId ?? current?.episodeId ?? "");
+    const videoId = String(message.videoId ?? current?.youtubeId ?? current?.sourceId ?? "");
     const failedCodec = normalizeCodec(
       message.codec ?? current?.codec ?? current?.requestedCodec ?? "unknown"
     );
 
-    // Solo YouTube. El anime `/media` no pasa por aquí ni se altera.
+    // Solo YouTube. Los vídeos directos no usan fallback de códec.
     if (!current || current.sourceType !== "youtube" || !isValidYoutubeId(videoId)) {
       return;
     }
@@ -1135,8 +1213,12 @@ function handleVideoMessage(guildId: string, ws: WebSocket, message: ClientMessa
   }
 
   if (type === "videoPlay") {
-    const sourceType = message.sourceType ?? "local";
-    const now = Date.now();
+    const sourceType = message.sourceType;
+
+    if (sourceType !== "youtube" && sourceType !== "direct") {
+      sendJson(ws, { type: "videoError", message: "Tipo de vídeo no válido." });
+      return;
+    }
 
     // ── YouTube: el iframe está bloqueado en Discord, así que el servidor
     //    lo sirve él mismo: en streaming (ffmpeg al vuelo, sin disco) o
@@ -1158,51 +1240,17 @@ function handleVideoMessage(guildId: string, ws: WebSocket, message: ClientMessa
       return;
     }
 
+    // ── Vídeo directo: URL MP4/WebM servida por el servidor o por un CDN. ──
     detachYoutube(guildId);
+    const src = String(message.src ?? message.url ?? "").trim();
 
-    // ── Vídeo directo: URL MP4/WebM o /media/... servido por nosotros. ──
-    if (sourceType === "direct") {
-      const src = String(message.src ?? message.url ?? "").trim();
-
-      if (!isDirectVideoUrl(src)) {
-        sendJson(ws, { type: "videoError", message: "URL directa no válida." });
-        return;
-      }
-
-      const title = String(message.title ?? "").trim() || titleFromUrl(src);
-      playDirectVideo(guildId, src, title);
+    if (!isDirectVideoUrl(src)) {
+      sendJson(ws, { type: "videoError", message: "URL directa no válida." });
       return;
     }
 
-    // ── Anime local (comportamiento actual). ──
-    const animeId = String(message.animeId ?? "");
-    const episodeId = String(message.episodeId ?? "");
-
-    const anime = scanLibrary().find((a) => a.id === animeId);
-    const episode = getEpisode(animeId, episodeId);
-
-    if (!anime || !episode) {
-      sendJson(ws, { type: "videoError", message: "Episodio no encontrado." });
-      return;
-    }
-
-    const state: VideoState = {
-      sourceType: "local",
-      animeId,
-      episodeId,
-      animeTitle: anime.title,
-      episodeTitle: episode.title,
-      src: `/media/${encodeURIComponent(animeId)}/${encodeURIComponent(episodeId)}`,
-      positionMs: clampPosition(message.positionMs),
-      paused: false,
-      startedAt: now,
-    };
-
-    videoStates.set(guildId, state);
-    console.log(
-      `[Activity] Vídeo en guild ${guildId}: ${anime.title} · ${episode.title}`
-    );
-    broadcast(guildId, serializeVideo(state));
+    const title = String(message.title ?? "").trim() || titleFromUrl(src);
+    playDirectVideo(guildId, src, title);
     return;
   }
 
@@ -1256,59 +1304,19 @@ function handleVideoMessage(guildId: string, ws: WebSocket, message: ClientMessa
     if (!current) return;
 
     // Ignora los "ended" duplicados que mandan otros clientes ya avanzados.
-    if (
-      message.animeId !== current.animeId ||
-      message.episodeId !== current.episodeId
-    ) {
+    if (message.sourceId !== current.sourceId) {
       return;
     }
 
-    if (current.sourceType !== "local") {
-      // YouTube o vídeo directo: si hay cola, pasa al siguiente.
-      if (advanceQueue(guildId)) {
-        console.log(`[Activity] Siguiente de la cola en guild ${guildId}`);
-        return;
-      }
-
-      videoStates.delete(guildId);
-      console.log(`[Activity] Fin en guild ${guildId}`);
-      broadcast(guildId, { type: "videoStop" });
+    // Si hay cola, pasa al siguiente; si no, el vídeo termina.
+    if (advanceQueue(guildId)) {
+      console.log(`[Activity] Siguiente de la cola en guild ${guildId}`);
       return;
     }
 
-    const anime = scanLibrary().find((a) => a.id === current.animeId);
-    const index = anime
-      ? anime.episodes.findIndex((e) => e.id === current.episodeId)
-      : -1;
-    const next = anime && index >= 0 ? anime.episodes[index + 1] : undefined;
-
-    // Último episodio (o serie desaparecida): volver al menú.
-    if (!anime || !next) {
-      videoStates.delete(guildId);
-      console.log(`[Activity] Fin de la serie en guild ${guildId}`);
-      broadcast(guildId, { type: "videoStop" });
-      return;
-    }
-
-    // Avance automático al siguiente episodio desde el segundo 0.
-    const now = Date.now();
-    const state: VideoState = {
-      sourceType: "local",
-      animeId: anime.id,
-      episodeId: next.id,
-      animeTitle: anime.title,
-      episodeTitle: next.title,
-      src: `/media/${encodeURIComponent(anime.id)}/${encodeURIComponent(next.id)}`,
-      positionMs: 0,
-      paused: false,
-      startedAt: now,
-    };
-
-    videoStates.set(guildId, state);
-    console.log(
-      `[Activity] Siguiente episodio en guild ${guildId}: ${anime.title} · ${next.title}`
-    );
-    broadcast(guildId, serializeVideo(state));
+    videoStates.delete(guildId);
+    console.log(`[Activity] Fin en guild ${guildId}`);
+    broadcast(guildId, { type: "videoStop" });
     return;
   }
 
@@ -1372,53 +1380,182 @@ export function startActivityServer(): void {
   const port = Number(process.env.ACTIVITY_PORT || DEFAULT_PORT);
   localBaseUrl = `http://127.0.0.1:${port}`;
 
+  // Avisos de configuración de seguridad (sin imprimir secretos).
+  if (!(process.env.DISCORD_CLIENT_SECRET ?? "").trim()) {
+    console.warn(
+      "[Activity] Falta DISCORD_CLIENT_SECRET. La Activity no podrá crear sesiones " +
+        "(el resto del bot sigue funcionando). Añádelo en .env."
+    );
+  }
+  if (!(process.env.ACTIVITY_SESSION_SECRET ?? "").trim()) {
+    console.warn(
+      "[Activity] ACTIVITY_SESSION_SECRET no está definido. Recomendado: un secreto " +
+        "de 32+ caracteres para que las sesiones sobrevivan a reinicios."
+    );
+  }
+  if (!(process.env.CLIENT_ID ?? "").trim()) {
+    console.warn("[Activity] Falta CLIENT_ID. La Activity no podrá verificar sesiones.");
+  }
+
+  // Secreto de este arranque: ffmpeg lo manda en /yt-raw y el túnel no puede
+  // reutilizarlo porque no lo conoce. Cambia al reiniciar el bot.
+  internalRequestToken = crypto.randomBytes(24).toString("hex");
+  setInternalAuthToken(internalRequestToken);
+
   try {
     const app = express();
     app.disable("x-powered-by");
 
-    // ── Biblioteca de anime ──
-    app.get("/api/library", (_req, res) => {
-      try {
-        res.setHeader("Cache-Control", "no-store");
-        res.json({ animes: publicLibrary() });
-      } catch (err) {
-        console.warn("[Activity] /api/library falló:", err);
-        res.status(500).json({ error: "library_failed" });
-      }
+    // Cabeceras defensivas. `no-referrer` evita que un token de la URL se
+    // escape por el Referer si el vídeo enlaza a otro sitio.
+    app.use((_req, res, next) => {
+      res.setHeader("X-Content-Type-Options", "nosniff");
+      res.setHeader("Referrer-Policy", "no-referrer");
+      next();
     });
 
-    // ── Vídeo local con soporte de Range (res.sendFile lo hace solo) ──
-    app.get("/media/:animeId/:episodeId", (req, res) => {
-      const animeId = req.params.animeId;
-      const episodeId = req.params.episodeId;
-      const episode = getEpisode(animeId, episodeId);
+    // Solo para /api/session: cuerpo pequeño y JSON.
+    app.use(express.json({ limit: "8kb" }));
 
-      if (!episode) {
-        res.status(404).json({ error: "not_found" });
+    // ─────────────────────────────────────────
+    // AUTENTICACIÓN
+    // ─────────────────────────────────────────
+
+    const sessionLimiter = new SlidingWindowRateLimiter(10, 60_000);
+    const globalSessionLimiter = new SlidingWindowRateLimiter(120, 60_000);
+    const apiLimiter = new SlidingWindowRateLimiter(120, 60_000);
+    const mediaTokenLimiter = new SlidingWindowRateLimiter(30, 60_000);
+
+    function headerToken(req: Request, name: string): string | null {
+      const value = req.headers[name.toLowerCase()];
+      if (typeof value === "string" && value.trim()) return value.trim();
+      return null;
+    }
+
+    function bearerToken(req: Request): string | null {
+      const header = headerToken(req, "authorization");
+      if (!header) return null;
+      const match = /^Bearer\s+(.+)$/i.exec(header);
+      return match ? match[1].trim() : null;
+    }
+
+    function queryToken(req: Request, name: string): string | null {
+      const value = req.query[name];
+      return typeof value === "string" && value ? value : null;
+    }
+
+    function sessionFromRequest(req: Request): ActivitySession | null {
+      const token =
+        bearerToken(req) ??
+        headerToken(req, "x-aiko-session") ??
+        queryToken(req, "session");
+
+      return verifyActivityToken(token, "session");
+    }
+
+    function mediaFromRequest(req: Request): ActivitySession | null {
+      const mediaToken =
+        queryToken(req, "token") ?? headerToken(req, "x-aiko-media");
+      const fromMedia = verifyActivityToken(mediaToken, "media");
+      if (fromMedia) return fromMedia;
+
+      // El cliente también puede usar la sesión por cabecera (nunca en URL).
+      return verifyActivityToken(bearerToken(req), "session");
+    }
+
+    function requireSession(req: Request, res: ExpressResponse, next: NextFunction): void {
+      const session = sessionFromRequest(req);
+
+      if (!session) {
+        res.status(401).json({ error: "unauthorized" });
         return;
       }
 
-      res.setHeader("Content-Type", episode.mime);
-      res.setHeader("Accept-Ranges", "bytes");
-      res.setHeader("Cache-Control", "no-store");
+      if (!apiLimiter.take(session.userId)) {
+        res.status(429).json({ error: "rate_limited" });
+        return;
+      }
 
-      res.sendFile(
-        episode.file,
-        { headers: { "Content-Type": episode.mime } },
-        (err) => {
-          if (!err) return;
-          // El cliente suele abortar al hacer seek; no es un error real.
-          const code = (err as NodeJS.ErrnoException).code;
-          if (code === "ECONNABORTED" || code === "EPIPE") return;
-          if (!res.headersSent) {
-            res.status(500).json({ error: "send_failed" });
-          }
+      res.locals.session = session;
+      next();
+    }
+
+    function requireMedia(req: Request, res: ExpressResponse, next: NextFunction): void {
+      const session = mediaFromRequest(req);
+
+      if (!session) {
+        // No se registra la URL: puede contener el token.
+        res.status(401).json({ error: "unauthorized" });
+        return;
+      }
+
+      res.locals.session = session;
+      next();
+    }
+
+    function requireInternal(req: Request, res: ExpressResponse, next: NextFunction): void {
+      const provided = queryToken(req, "itok") ?? "";
+      if (!internalRequestToken || !safeEqual(provided, internalRequestToken)) {
+        res.status(403).json({ error: "forbidden" });
+        return;
+      }
+      next();
+    }
+
+    // Canjea el code OAuth2 + verifica la instancia. Público (lo llama el
+    // frontend), pero limitado y sin filtrar detalles internos.
+    app.post("/api/session", async (req, res) => {
+      const body = (req.body ?? {}) as { code?: unknown; instanceId?: unknown };
+      const code = typeof body.code === "string" ? body.code : "";
+      const instanceId =
+        typeof body.instanceId === "string" ? body.instanceId.trim().slice(0, 200) : "";
+
+      if (!globalSessionLimiter.take("global") || !sessionLimiter.take(instanceId || "missing")) {
+        res.status(429).json({ error: "rate_limited" });
+        return;
+      }
+
+      try {
+        const { session, token, expiresAt } = await createActivitySession(code, instanceId);
+        res.setHeader("Cache-Control", "no-store");
+        res.json({
+          token,
+          expiresAt,
+          guildId: session.guildId,
+          userId: session.userId,
+        });
+      } catch (err) {
+        const authError = err instanceof ActivityAuthError ? err : null;
+        const status = authError?.status ?? 500;
+        const message =
+          status >= 500
+            ? "No se pudo iniciar la sesión."
+            : authError?.message ?? "No se pudo iniciar la sesión.";
+
+        if (!authError) {
+          console.warn("[Activity] Error inesperado creando sesión:", err);
         }
-      );
+
+        res.status(status).json({ error: "session_failed", message });
+      }
+    });
+
+    // Token corto para <video src>, que no admite cabeceras.
+    app.post("/api/media-token", requireSession, (_req, res) => {
+      const session = res.locals.session as ActivitySession;
+
+      if (!mediaTokenLimiter.take(session.userId)) {
+        res.status(429).json({ error: "rate_limited" });
+        return;
+      }
+
+      const issued = issueMediaToken(session);
+      res.setHeader("Cache-Control", "no-store");
+      res.json(issued);
     });
 
     // ── YouTube: MP4 ya descargado y mezclado en local (con Range) ──
-    app.get("/yt/:videoId", (req, res) => {
+    app.get("/yt/:videoId", requireMedia, (req, res) => {
       const videoId = String(req.params.videoId ?? "");
 
       if (!isValidYoutubeId(videoId)) {
@@ -1450,13 +1587,13 @@ export function startActivityServer(): void {
     });
 
     // Estado de la preparación (útil para depurar).
-    app.get("/api/youtube/:videoId", (req, res) => {
+    app.get("/api/youtube/:videoId", requireSession, (req, res) => {
       res.setHeader("Cache-Control", "no-store");
       res.json({ job: youtubeStatus(String(req.params.videoId ?? "")) });
     });
 
     // ── YouTube rápido: MP4 completo en RAM (con Range) ────────────────
-    app.get("/yt-mem/:videoId", async (req, res) => {
+    app.get("/yt-mem/:videoId", requireMedia, async (req, res) => {
       const videoId = String(req.params.videoId ?? "");
 
       if (!isValidYoutubeId(videoId)) {
@@ -1538,7 +1675,7 @@ export function startActivityServer(): void {
     // Proxy de las URLs de googlevideo para ffmpeg. Existe porque
     // googlevideo rechaza los rangos por sufijo (bytes=-N) que ffmpeg usa
     // al abrir o seekear un MP4 fragmentado; aquí se traducen.
-    app.get("/yt-raw/:videoId/:kind", async (req, res) => {
+    app.get("/yt-raw/:videoId/:kind", requireInternal, async (req, res) => {
       const videoId = String(req.params.videoId ?? "");
       const kind = req.params.kind === "a" ? "audio" : "video";
 
@@ -1692,7 +1829,7 @@ export function startActivityServer(): void {
 
     // Remuxea YouTube al vuelo con ffmpeg (MP4 fragmentado por stdout).
     // `?t=` es la posición inicial en segundos; no se guarda nada en disco.
-    app.get("/yt-stream/:videoId", async (req, res) => {
+    app.get("/yt-stream/:videoId", requireMedia, async (req, res) => {
       const videoId = String(req.params.videoId ?? "");
 
       if (!isValidYoutubeId(videoId)) {
@@ -1844,35 +1981,60 @@ export function startActivityServer(): void {
     });
 
     app.get("/healthz", (_req, res) => {
-      res.json({
-        ok: true,
-        guilds: gifStates.size,
-        videos: videoStates.size,
-        clients: clients.size,
-      });
+      // Mínimo informativo: no revela guilds, sesiones ni conteos.
+      res.json({ ok: true });
     });
+
+    // Cuerpo malformado o demasiado grande: 400 sin stacktrace.
+    app.use(
+      (err: { type?: string; status?: number }, _req: Request, res: ExpressResponse, next: NextFunction) => {
+        if (err?.type === "entity.parse.failed" || err?.type === "entity.too.large") {
+          res.status(400).json({ error: "bad_request" });
+          return;
+        }
+        if (err?.status === 413) {
+          res.status(413).json({ error: "payload_too_large" });
+          return;
+        }
+        next(err);
+      }
+    );
 
     const server = http.createServer(app);
     // Mantener viva la conexión entre peticiones de vídeo (Discord/Electron
     // reutiliza la conexión) y evitar el timeout por defecto de 5 s.
     server.keepAliveTimeout = 65_000;
     server.headersTimeout = 66_000;
-    const wss = new WebSocketServer({ server, path: "/ws" });
+    const wss = new WebSocketServer({
+      server,
+      path: "/ws",
+      // Los mensajes son pequeños JSON; corta lo que intente inflar memoria.
+      maxPayload: 16 * 1024,
+      perMessageDeflate: false,
+    });
 
     wss.on("connection", (ws, req) => {
-      let guildId = "";
+      let wsSession: ActivitySession | null = null;
 
       try {
         const url = new URL(req.url ?? "/ws", "http://localhost");
-        guildId = url.searchParams.get("guild")?.trim() ?? "";
+        wsSession = verifyActivityToken(url.searchParams.get("session"), "session");
       } catch {
-        guildId = "";
+        wsSession = null;
       }
 
-      if (!guildId) {
-        ws.close(4000, "missing guild");
+      if (!wsSession) {
+        ws.close(4001, "unauthorized");
         return;
       }
+
+      const session = wsSession;
+      const guildId = session.guildId; // del token firmado, no del cliente
+      (ws as WebSocket & { sessionExpiry?: number }).sessionExpiry = session.expiresAt;
+
+      // Frecuencia: ningún usuario honesto necesita más. Si se pasa, cierra.
+      const messageLimiter = new SlidingWindowRateLimiter(30, 10_000);
+      let invalidCount = 0;
 
       let sockets = clients.get(guildId);
       if (!sockets) {
@@ -1886,8 +2048,6 @@ export function startActivityServer(): void {
       );
 
       // Estado inmediato para clientes que llegan tarde.
-      sendJson(ws, { type: "library", animes: publicLibrary() });
-
       const gifState = gifStates.get(guildId);
       if (gifState) {
         sendJson(ws, { type: "show", gif: gifState.gif, title: gifState.title });
@@ -1911,15 +2071,36 @@ export function startActivityServer(): void {
       });
 
       ws.on("message", (raw) => {
-        let message: ClientMessage;
+        // Nunca registrar `raw`: puede contener URLs con tokens.
 
-        try {
-          message = JSON.parse(String(raw)) as ClientMessage;
-        } catch {
+        // Si la sesión caducó con la conexión abierta, cierra para que el
+        // cliente renueve contra Discord en la reconexión.
+        if (Date.now() > session.expiresAt) {
+          ws.close(4001, "session expired");
           return;
         }
 
-        if (!message || typeof message !== "object") return;
+        let parsed: unknown;
+
+        try {
+          parsed = JSON.parse(String(raw));
+        } catch {
+          invalidCount += 1;
+          if (invalidCount >= 10) ws.close(4008, "too many invalid messages");
+          return;
+        }
+
+        if (!messageLimiter.take(session.userId)) {
+          ws.close(4009, "rate limited");
+          return;
+        }
+
+        const message = sanitizeClientMessage(parsed);
+        if (!message) {
+          invalidCount += 1;
+          if (invalidCount >= 20) ws.close(4008, "too many invalid messages");
+          return;
+        }
 
         try {
           handleVideoMessage(guildId, ws, message);
@@ -1945,16 +2126,24 @@ export function startActivityServer(): void {
       });
     });
 
-    // Ping periódico para detectar conexiones muertas.
+    // Ping periódico para detectar conexiones muertas + sesiones caducadas.
     heartbeat = setInterval(() => {
+      const now = Date.now();
       for (const sockets of clients.values()) {
         for (const ws of sockets) {
-          const alive = (ws as WebSocket & { isAlive?: boolean }).isAlive;
+          const extended = ws as WebSocket & { isAlive?: boolean; sessionExpiry?: number };
+
+          if (extended.sessionExpiry !== undefined && extended.sessionExpiry < now) {
+            ws.close(4001, "session expired");
+            continue;
+          }
+
+          const alive = extended.isAlive;
           if (alive === false) {
             ws.terminate();
             continue;
           }
-          (ws as WebSocket & { isAlive?: boolean }).isAlive = false;
+          extended.isAlive = false;
           try { ws.ping(); } catch { /* ignorar */ }
         }
       }
@@ -1987,10 +2176,12 @@ export function startActivityServer(): void {
       started = false;
     });
 
-    server.listen(port, () => {
+    // Solo loopback: el túnel (Tailscale Funnel/cloudflared) habla con el
+    // proceso local, no hace falta exponer el puerto a la red.
+    server.listen(port, "127.0.0.1", () => {
       started = true;
-      console.log(`[Activity] Servidor escuchando en el puerto ${port} (IPv4 + IPv6)`);
-      console.log(`[Activity] WebSocket en ws://localhost:${port}/ws?guild=ID`);
+      console.log(`[Activity] Servidor escuchando en 127.0.0.1:${port} (solo loopback)`);
+      console.log(`[Activity] WebSocket autenticado en ws://localhost:${port}/ws`);
       console.log(`[Activity] Estáticos desde ${PUBLIC_DIR}`);
     });
 
@@ -2025,6 +2216,8 @@ export function stopActivityServer(): void {
     videoStates.clear();
     videoQueues.clear();
     youtubeTitleCache.clear();
+    internalRequestToken = "";
+    setInternalAuthToken("");
     for (const guildId of [...youtubeSubs.keys()]) detachYoutube(guildId);
     socketServer?.close();
     httpServer?.close();
@@ -2036,3 +2229,4 @@ export function stopActivityServer(): void {
     started = false;
   }
 }
+

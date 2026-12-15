@@ -1,6 +1,5 @@
 import { DiscordSDK } from "@discord/embedded-app-sdk";
 import "./style.css";
-import { initDebugPanel } from "./debug-panel";
 import {
   YouTubePlayer,
   extractYoutubeId,
@@ -13,28 +12,15 @@ import { applyUrlMappings } from "./discord-patches";
 // TIPOS
 // ─────────────────────────────────────────────
 
-interface PublicEpisode {
-  id: string;
-  title: string;
-  number: number | null;
-  size: number;
-  src: string;
-}
-
-interface PublicAnime {
-  id: string;
-  title: string;
-  episodes: PublicEpisode[];
-}
-
 interface VideoStatePayload {
   type: "video";
-  sourceType?: "local" | "direct" | "youtube";
-  animeId?: string;
-  episodeId?: string;
-  animeTitle?: string;
-  episodeTitle?: string;
+  sourceType?: "direct" | "youtube";
+  /** ID de YouTube o URL del vídeo directo. */
+  sourceId?: string;
+  /** Título visible. */
   title?: string;
+  /** YouTube: ID del vídeo. */
+  youtubeId?: string | null;
   src: string;
   positionMs: number;
   paused: boolean;
@@ -56,7 +42,6 @@ interface VideoStatePayload {
 type ServerMessage =
   | { type: "show"; gif?: string; title?: string }
   | { type: "hide" }
-  | { type: "library"; animes?: PublicAnime[] }
   | VideoStatePayload
   | { type: "videoStop" }
   | { type: "videoError"; message?: string; externalUrl?: string | null }
@@ -88,15 +73,11 @@ const gifToastFull = el<HTMLButtonElement>("#gif-toast-full");
 const gifToastClose = el<HTMLButtonElement>("#gif-toast-close");
 
 const statusEl = el<HTMLParagraphElement>("#status");
-const libraryEl = el<HTMLDivElement>("#library");
-const libraryCountEl = el<HTMLSpanElement>("#library-count");
-const refreshBtn = el<HTMLButtonElement>("#btn-refresh");
 
 const videoEl = el<HTMLVideoElement>("#video");
 const ytEl = el<HTMLIFrameElement>("#yt-player");
 const playerEl = el<HTMLElement>("#player");
 const playerTitleEl = el<HTMLDivElement>("#player-title");
-const libraryBtn = el<HTMLButtonElement>("#btn-library");
 const closeVideoBtn = el<HTMLButtonElement>("#btn-close-video");
 const openYoutubeBtn = el<HTMLButtonElement>("#btn-open-youtube");
 const playPauseBtn = el<HTMLButtonElement>("#btn-playpause");
@@ -108,10 +89,6 @@ const volumeEl = el<HTMLInputElement>("#volume");
 const fullscreenBtn = el<HTMLButtonElement>("#btn-fullscreen");
 
 // Menú
-const tabAnimeBtn = el<HTMLButtonElement>("#tab-anime");
-const tabVideoBtn = el<HTMLButtonElement>("#tab-video");
-const animePaneEl = el<HTMLDivElement>("#anime-pane");
-const videoPaneEl = el<HTMLDivElement>("#video-pane");
 const srcYoutubeBtn = el<HTMLButtonElement>("#src-youtube");
 const srcDirectBtn = el<HTMLButtonElement>("#src-direct");
 const modeStreamBtn = el<HTMLButtonElement>("#mode-stream");
@@ -145,10 +122,6 @@ const preparingOverlay = el<HTMLDivElement>("#preparing-overlay");
 const preparingFill = el<HTMLDivElement>("#preparing-fill");
 const preparingText = el<HTMLParagraphElement>("#preparing-text");
 
-const drawerEl = el<HTMLElement>("#drawer");
-const drawerLibraryEl = el<HTMLDivElement>("#drawer-library");
-const closeDrawerBtn = el<HTMLButtonElement>("#btn-close-drawer");
-
 // ─────────────────────────────────────────────
 // ESTADO
 // ─────────────────────────────────────────────
@@ -156,19 +129,16 @@ const closeDrawerBtn = el<HTMLButtonElement>("#btn-close-drawer");
 const DEFAULT_GIF = "/ardilla.gif";
 const RECONNECT_BASE_MS = 1_000;
 const RECONNECT_MAX_MS = 15_000;
-const SAVE_EVERY_MS = 5_000;
 
-let library: PublicAnime[] = [];
 let playerActive = false;
 let gifActive = false;
 let gifFull = false;
 let currentGifPath = DEFAULT_GIF;
 
-let currentVideo: { animeId: string; episodeId: string } | null = null;
+let currentVideo: { sourceId: string } | null = null;
 let lastVideoState: VideoStatePayload | null = null;
 let pendingSeekSeconds: number | null = null;
 let seeking = false;
-let lastSaveAt = 0;
 
 // Streaming de YouTube: ffmpeg puede reiniciar los timestamps a 0 al
 // arrancar desde `?t=`, así que guardamos el desfase para mostrar el
@@ -177,6 +147,8 @@ let streamOffset = 0;
 let streamPendingStart = 0;
 let streamSeekSeq = -1;
 let streamRetries = 0;
+/** Reintentos por token caducado/sin token en rutas propias. */
+let mediaRetryCount = 0;
 let codecFailedAttempt: string | null = null;
 // Reintento único de la MISMA fuente antes de cambiar de códec: un 403
 // transitorio de YouTube se recupera sin descargar otro formato.
@@ -190,7 +162,7 @@ let memSrcInUse = "";
 
 // Vigilante de atascos del flujo de YouTube (`/yt-stream`). Si el vídeo deja
 // de avanzar sin dar error, se recarga desde la última posición. No afecta
-// al anime local, a los vídeos directos ni al MP4 en RAM.
+// al vídeo directo ni al MP4 en RAM.
 const STREAM_STALL_MS = 10_000;
 const STREAM_HEALTHY_MS = 20_000;
 const STREAM_MAX_STALL_RETRIES = 3;
@@ -204,8 +176,8 @@ let lastStreamProgressTime = -1;
 let lastVideoStateAt = 0;
 
 // Reproductor
-type PlayerMode = "local" | "youtube";
-let playerMode: PlayerMode = "local";
+type PlayerMode = "html5" | "youtube";
+let playerMode: PlayerMode = "html5";
 
 // Pestaña de menú y origen del vídeo
 let videoSource: "youtube" | "direct" = "youtube";
@@ -217,7 +189,6 @@ let queueItems: QueueItemPayload[] = [];
 let socket: WebSocket | null = null;
 let reconnectTimer: number | null = null;
 let attempt = 0;
-let currentGuildId = "";
 
 let discordSdk: DiscordSDK | null = null;
 let currentYoutubeUrl: string | null = null;
@@ -256,138 +227,6 @@ function formatTime(totalSeconds: number): string {
   const pad = (n: number) => String(n).padStart(2, "0");
 
   return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`;
-}
-
-// ─────────────────────────────────────────────
-// PROGRESO (localStorage)
-// ─────────────────────────────────────────────
-
-function progressKey(animeId: string, episodeId: string): string {
-  return `aiko.progress.${animeId}.${episodeId}`;
-}
-
-function getProgress(animeId: string, episodeId: string): number {
-  try {
-    const raw = localStorage.getItem(progressKey(animeId, episodeId));
-    const value = raw ? Number(raw) : 0;
-    return Number.isFinite(value) && value > 0 ? value : 0;
-  } catch {
-    return 0;
-  }
-}
-
-function saveProgress(animeId: string, episodeId: string, seconds: number): void {
-  if (!Number.isFinite(seconds) || seconds <= 0) return;
-  try {
-    localStorage.setItem(progressKey(animeId, episodeId), String(Math.floor(seconds)));
-  } catch {
-    /* almacenamiento no disponible */
-  }
-}
-
-function clearProgress(animeId: string, episodeId: string): void {
-  try {
-    localStorage.removeItem(progressKey(animeId, episodeId));
-  } catch {
-    /* ignorar */
-  }
-}
-
-// ─────────────────────────────────────────────
-// BIBLIOTECA
-// ─────────────────────────────────────────────
-
-function episodeButton(anime: PublicAnime, episode: PublicEpisode): HTMLButtonElement {
-  const btn = document.createElement("button");
-  btn.type = "button";
-  btn.className = "episode";
-
-  const num = document.createElement("span");
-  num.className = "ep-num";
-  num.textContent = episode.number != null ? String(episode.number) : "•";
-
-  const label = document.createElement("span");
-  label.className = "ep-label";
-  label.textContent = episode.title;
-
-  const saved = getProgress(anime.id, episode.id);
-  const progress = document.createElement("span");
-  progress.className = "ep-progress";
-  progress.textContent = saved > 5 ? formatTime(saved) : "";
-
-  btn.append(num, label, progress);
-
-  btn.addEventListener("click", () => {
-    send({
-      type: "videoPlay",
-      animeId: anime.id,
-      episodeId: episode.id,
-      positionMs: saved > 5 ? Math.round(saved * 1000) : 0,
-    });
-    closeDrawer();
-  });
-
-  return btn;
-}
-
-function renderInto(container: HTMLElement): void {
-  container.replaceChildren();
-
-  if (library.length === 0) {
-    const empty = document.createElement("p");
-    empty.className = "library-empty";
-    empty.textContent =
-      "No se encontraron animes. Comprueba que ANIME_DIR apunte a la carpeta correcta y pulsa ⟳.";
-    container.appendChild(empty);
-    return;
-  }
-
-  for (const anime of library) {
-    const details = document.createElement("details");
-    // Con una sola serie, se abre directamente para ahorrar un clic.
-    if (library.length === 1) details.open = true;
-
-    const summary = document.createElement("summary");
-    const name = document.createElement("span");
-    name.textContent = anime.title;
-    const count = document.createElement("span");
-    count.className = "count";
-    count.textContent = `${anime.episodes.length} ep.`;
-    summary.append(name, count);
-    details.appendChild(summary);
-
-    const list = document.createElement("div");
-    list.className = "episodes";
-    for (const episode of anime.episodes) {
-      list.appendChild(episodeButton(anime, episode));
-    }
-    details.appendChild(list);
-
-    container.appendChild(details);
-  }
-}
-
-function renderLibrary(): void {
-  renderInto(libraryEl);
-  renderInto(drawerLibraryEl);
-  const series = library.length;
-  libraryCountEl.textContent = `${series} serie${series === 1 ? "" : "s"}`;
-}
-
-async function refreshLibrary(): Promise<void> {
-  try {
-    const res = await fetch("/api/library", { cache: "no-store" });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-
-    const data = (await res.json()) as { animes?: PublicAnime[] };
-    if (Array.isArray(data.animes)) {
-      library = data.animes;
-      renderLibrary();
-    }
-  } catch (err) {
-    console.warn("[Activity] No se pudo recargar la biblioteca:", err);
-    setStatus("No se pudo cargar la biblioteca.", true);
-  }
 }
 
 // ─────────────────────────────────────────────
@@ -484,7 +323,8 @@ function absoluteTime(): number {
 function streamSrc(videoId: string, startSeconds: number, codec?: string | null): string {
   const t = Math.max(0, Math.floor(startSeconds));
   const base = `/yt-stream/${encodeURIComponent(videoId)}?t=${t}`;
-  return codec ? `${base}&codec=${encodeURIComponent(codec)}` : base;
+  const withCodec = codec ? `${base}&codec=${encodeURIComponent(codec)}` : base;
+  return mediaUrl(withCodec);
 }
 
 /** Recarga el flujo de YouTube desde `position` (segundos absolutos). */
@@ -497,7 +337,7 @@ function reloadStream(position: number): void {
 
   streamPendingStart = Math.max(0, position);
   streamOffset = 0;
-  videoEl.src = streamSrc(currentVideo.episodeId, streamPendingStart, lastVideoState?.codec);
+  videoEl.src = streamSrc(currentVideo.sourceId, streamPendingStart, lastVideoState?.codec);
   videoEl.load();
 
   if (!lastVideoState.paused) attemptPlay();
@@ -606,7 +446,8 @@ function attemptPlay(): void {
     .play()
     .then(() => hideAutoplay())
     .catch((err: unknown) => {
-      // Debug temporal; NO cambia el comportamiento de autoplay.
+      // Discord puede rechazar play() sin gesto de usuario: se registra y se
+      // ofrece el botón de reproducción manual.
       console.error("[attemptPlay] play() rejected", {
         name: err instanceof Error ? err.name : undefined,
         message: err instanceof Error ? err.message : String(err),
@@ -696,12 +537,11 @@ function isYoutubeEmbedSrc(src: string): boolean {
  * Elige el reproductor por TIPO DE FUENTE:
  *   - `sourceType==='youtube'` + src de embed (`/.proxy/youtube/embed/...` o
  *     `youtube.com/embed/...`) → IFrame Player API (`setPlayerMode('youtube')`).
- *   - `sourceType==='local'` (anime) y `'direct'` → `<video>` normal.
- *   - YouTube servido por el bot (`/yt-mem`, `/yt-stream`, `/yt`) → `<video>`.
+ *   - `sourceType==='direct'` y YouTube servido por el bot → `<video>`.
  */
 function playerModeFor(state: VideoStatePayload): PlayerMode {
-  if ((state.sourceType ?? "local") !== "youtube") return "local";
-  return isYoutubeEmbedSrc(state.src) ? "youtube" : "local";
+  if (state.sourceType !== "youtube") return "html5";
+  return isYoutubeEmbedSrc(state.src) ? "youtube" : "html5";
 }
 
 function getYoutubePlayer(): YouTubePlayer {
@@ -758,17 +598,16 @@ function applyVideoState(state: VideoStatePayload): void {
 
   updateBodyModes();
 
-  const animeTitle = state.animeTitle ?? "Vídeo";
-  const episodeTitle = state.episodeTitle ?? state.title ?? "Vídeo";
-  playerTitleEl.textContent = `${animeTitle} · ${episodeTitle}`;
+  const title = state.title ?? "Vídeo";
+  playerTitleEl.textContent = title;
 
-  const sourceType = state.sourceType ?? "local";
+  const sourceType = state.sourceType ?? "direct";
   const isYoutube = sourceType === "youtube";
 
   if (isYoutube) {
     currentYoutubeUrl =
       state.externalUrl ??
-      (state.episodeId ? `https://www.youtube.com/watch?v=${state.episodeId}` : null);
+      (state.youtubeId ? `https://www.youtube.com/watch?v=${state.youtubeId}` : null);
     openYoutubeBtn.classList.remove("hidden");
   } else {
     currentYoutubeUrl = null;
@@ -777,7 +616,7 @@ function applyVideoState(state: VideoStatePayload): void {
 
   // ── YouTube vía IFrame Player API (`/.proxy/youtube/embed/ID`). ──
   // El reproductor se elige por TIPO DE FUENTE: `sourceType==='youtube'` con
-  // src de embed → iframe; anime local / vídeo directo → `<video>`.
+  // src de embed → iframe; vídeo directo → `<video>`.
   if (playerModeFor(state) === "youtube") {
     setPlayerMode("youtube");
     currentVideo = null;
@@ -792,8 +631,8 @@ function applyVideoState(state: VideoStatePayload): void {
 
     const id =
       extractYoutubeId(state.src) ??
-      (state.episodeId && /^[a-zA-Z0-9_-]{11}$/.test(state.episodeId)
-        ? state.episodeId
+      (state.youtubeId && /^[a-zA-Z0-9_-]{11}$/.test(state.youtubeId)
+        ? state.youtubeId
         : null);
 
     if (id) {
@@ -803,8 +642,8 @@ function applyVideoState(state: VideoStatePayload): void {
     return;
   }
 
-  // ── Anime local, vídeo directo o YouTube ya preparado. ──
-  setPlayerMode("local");
+  // ── Vídeo directo o YouTube ya preparado. ──
+  setPlayerMode("html5");
   if (youtubePlayer) {
     youtubePlayer.stop();
   }
@@ -834,15 +673,9 @@ function applyVideoState(state: VideoStatePayload): void {
 
   hidePreparing();
 
-  const animeId =
-    state.animeId ??
-    (isYoutube ? "video-youtube" : sourceType === "direct" ? "video-direct" : "anime");
-  const episodeId = state.episodeId ?? state.src;
+  const sourceId = state.sourceId ?? state.youtubeId ?? state.src;
 
-  const isNew =
-    !currentVideo ||
-    currentVideo.animeId !== animeId ||
-    currentVideo.episodeId !== episodeId;
+  const isNew = !currentVideo || currentVideo.sourceId !== sourceId;
 
   // Vídeo nuevo: vuelve a permitir un reintento de la misma fuente.
   if (isNew) sameSourceRetryKey = null;
@@ -862,7 +695,7 @@ function applyVideoState(state: VideoStatePayload): void {
       (isNew || seeked || usingMem);
     const needsReload = isNew || (!usingMem && seeked);
 
-    currentVideo = { animeId, episodeId };
+    currentVideo = { sourceId };
 
     if (shouldUseMem) {
       usingMem = true;
@@ -875,7 +708,7 @@ function applyVideoState(state: VideoStatePayload): void {
       hideAutoplay();
       clearStreamStallWatch();
       videoEl.preload = "auto";
-      videoEl.src = memSrc;
+      videoEl.src = mediaUrl(memSrc);
       videoEl.load();
       updateDuration();
       updatePlayPause(state.paused);
@@ -894,7 +727,7 @@ function applyVideoState(state: VideoStatePayload): void {
       streamOffset = 0;
       hideAutoplay();
       videoEl.preload = "auto";
-      videoEl.src = streamSrc(episodeId, streamPendingStart, state.codec);
+      videoEl.src = streamSrc(sourceId, streamPendingStart, state.codec);
       videoEl.load();
     } else if (usingMem) {
       // Mismo MP4 en RAM: sigue los seeks/sync sin recargar el flujo.
@@ -917,16 +750,16 @@ function applyVideoState(state: VideoStatePayload): void {
   streamOffset = 0;
   streamRetries = 0;
   clearStreamStallWatch();
-  // YouTube en MP4: precarga para evitar cortes al empezar. El anime sigue
-  // con `metadata` (no se toca su comportamiento).
+  // YouTube en MP4: precarga para evitar cortes al empezar. Los vídeos
+  // directos usan `metadata` para no descargar de más.
   videoEl.preload = isYoutube ? "auto" : "metadata";
 
   if (isNew) {
-    currentVideo = { animeId, episodeId };
+    currentVideo = { sourceId };
     pendingSeekSeconds = targetSeconds(state);
     seeking = false;
     hideAutoplay();
-    videoEl.src = state.src;
+    videoEl.src = mediaUrl(state.src);
     videoEl.load();
   } else if (!seeking) {
     syncCurrent(state);
@@ -936,7 +769,7 @@ function applyVideoState(state: VideoStatePayload): void {
   updatePlayPause(state.paused);
 }
 
-function stopLocalVideo(): void {
+function stopVideo(): void {
   currentVideo = null;
   lastVideoState = null;
   pendingSeekSeconds = null;
@@ -961,11 +794,10 @@ function stopLocalVideo(): void {
   }
   ytPlaying = false;
   ytEl.src = "";
-  setPlayerMode("local");
+  setPlayerMode("html5");
   currentYoutubeUrl = null;
   openYoutubeBtn.classList.add("hidden");
   playerTitleEl.textContent = "";
-  closeDrawer();
   setQuickQueueOpen(false);
 
   if (gifActive) {
@@ -984,7 +816,7 @@ function togglePlay(): void {
     toggleYoutubePlayback();
     return;
   }
-  if (!currentVideo || playerMode !== "local") return;
+  if (!currentVideo || playerMode !== "html5") return;
 
   // Si el flujo de YouTube se cortó, un clic lo recarga en la posición actual.
   if (isStream() && videoEl.error && lastVideoState) {
@@ -1008,6 +840,7 @@ videoEl.addEventListener("loadstart", () => {
   videoEl.playbackRate = 1;
 });
 videoEl.addEventListener("loadedmetadata", () => {
+  mediaRetryCount = 0;
   // Streaming: ffmpeg arranca en ?t= y normalmente reinicia a 0; guarda el
   // desfase para que la barra y el tiempo muestren la posición real.
   if (isStream()) {
@@ -1042,14 +875,6 @@ videoEl.addEventListener("timeupdate", () => {
     seekEl.value = String(current);
     timeCurrentEl.textContent = formatTime(current);
   }
-
-  if (!currentVideo || pendingSeekSeconds !== null) return;
-
-  const now = Date.now();
-  if (now - lastSaveAt >= SAVE_EVERY_MS) {
-    lastSaveAt = now;
-    saveProgress(currentVideo.animeId, currentVideo.episodeId, current);
-  }
 });
 
 // Si el flujo se queda sin datos, el vigilante recarga desde la posición.
@@ -1064,20 +889,59 @@ videoEl.addEventListener("play", () => {
 videoEl.addEventListener("pause", () => {
   clearStreamStallWatch();
   updatePlayPause(true);
-  const current = absoluteTime();
-  if (currentVideo && pendingSeekSeconds === null && Number.isFinite(current)) {
-    saveProgress(currentVideo.animeId, currentVideo.episodeId, current);
-  }
 });
 
 videoEl.addEventListener("ended", () => {
   clearStreamStallWatch();
   if (!currentVideo) return;
-  const ended = { animeId: currentVideo.animeId, episodeId: currentVideo.episodeId };
-  clearProgress(ended.animeId, ended.episodeId);
-  // El servidor decide: siguiente episodio o volver al menú si era el último.
-  send({ type: "videoEnded", ...ended });
+  // El servidor decide: siguiente de la cola o volver al menú si era el último.
+  send({ type: "videoEnded", sourceId: currentVideo.sourceId });
 });
+
+function scrubUrl(url: string): string {
+  try {
+    const parsed = new URL(url, window.location.origin);
+    for (const key of [...parsed.searchParams.keys()]) {
+      parsed.searchParams.set(key, "[redacted]");
+    }
+    return parsed.toString();
+  } catch {
+    return url.replace(/([?&][^=]+=)[^&]*/g, "$1[redacted]");
+  }
+}
+
+/** Versión de la URL sin query sensible, para logs. */
+function safeLogUrl(url: string | null | undefined): string {
+  return scrubUrl(url ?? "");
+}
+
+const OWN_MEDIA_PATH = /^\/(media|yt|yt-mem|yt-stream)(\/|$)/;
+
+function isOwnMediaSrc(url: string): boolean {
+  try {
+    return OWN_MEDIA_PATH.test(new URL(url, window.location.origin).pathname);
+  } catch {
+    return false;
+  }
+}
+
+/** Quita `token` de la URL y devuelve ruta + query listas para `mediaUrl`. */
+function stripTokenParam(url: string): string {
+  try {
+    const parsed = new URL(url, window.location.origin);
+    parsed.searchParams.delete("token");
+    return `${parsed.pathname}${parsed.search}${parsed.hash}`;
+  } catch {
+    return url.replace(/([?&])token=[^&]*/, "$1").replace(/[?&]$/, "");
+  }
+}
+
+async function retrySrcWithFreshToken(originalSrc: string): Promise<void> {
+  await refreshMediaToken();
+  videoEl.src = mediaUrl(stripTokenParam(originalSrc));
+  videoEl.load();
+  void attemptPlay();
+}
 
 videoEl.addEventListener("error", () => {
   clearStreamStallWatch();
@@ -1088,12 +952,21 @@ videoEl.addEventListener("error", () => {
     "[Activity] Error al reproducir el vídeo",
     code,
     videoEl.error?.message,
-    videoEl.currentSrc
+    safeLogUrl(videoEl.currentSrc)
   );
+
+  // ── 401/403 por token caducado o sin token: renueva y reintenta UNA vez. ──
+  const currentSrc = videoEl.currentSrc ?? "";
+  if (isOwnMediaSrc(currentSrc) && mediaRetryCount < 1) {
+    mediaRetryCount += 1;
+    hideAutoplay();
+    window.setTimeout(() => { void retrySrcWithFreshToken(currentSrc); }, 400);
+    return;
+  }
 
   // ── Fallback de códec (YouTube): NO reintentar mismo archivo. ──
   // `MEDIA_ERR_SRC_NOT_SUPPORTED` (4) o `DECODER_ERROR_NOT_SUPPORTED`.
-  // UNA vez por intento; no "Reconectando". Anime `/media` no entra.
+  // UNA vez por intento; no "Reconectando". Los vídeos directos no entran.
   const message = videoEl.error?.message ?? "";
   const isDecoderError =
     lastVideoState?.sourceType === "youtube" &&
@@ -1102,7 +975,7 @@ videoEl.addEventListener("error", () => {
 
   if (isDecoderError && currentVideo && lastVideoState) {
     const videoId =
-      lastVideoState.episodeId ??
+      lastVideoState.youtubeId ??
       extractYoutubeId(lastVideoState.src) ??
       extractYoutubeId(videoEl.currentSrc) ??
       "";
@@ -1117,7 +990,7 @@ videoEl.addEventListener("error", () => {
         : lastVideoState.src.startsWith("/yt/")
           ? "download"
           : "mem";
-    const attemptKey = `${videoId}|${codec}|${lastVideoState.seekSeq ?? 0}|${videoEl.currentSrc}`;
+    const attemptKey = `${videoId}|${codec}|${lastVideoState.seekSeq ?? 0}|${safeLogUrl(videoEl.currentSrc)}`;
 
     // Antes de cambiar de códec, reintenta UNA vez la misma fuente: así un
     // 403 transitorio de YouTube no obliga a descargar otro formato.
@@ -1158,7 +1031,7 @@ videoEl.addEventListener("error", () => {
     pendingSeekSeconds = Math.max(0, targetSeconds(streamState));
     hideAutoplay();
     videoEl.preload = "auto";
-    videoEl.src = streamState.memSrc;
+    videoEl.src = mediaUrl(streamState.memSrc);
     videoEl.load();
     return;
   }
@@ -1207,7 +1080,6 @@ seekEl.addEventListener("change", () => {
   if (lastVideoState?.stream) {
     if (currentVideo) {
       send({ type: "videoSeek", positionMs: Math.round(position * 1000) });
-      saveProgress(currentVideo.animeId, currentVideo.episodeId, position);
     }
     if (!isStream()) {
       try { videoEl.currentTime = position; } catch { /* ignorar */ }
@@ -1219,7 +1091,6 @@ seekEl.addEventListener("change", () => {
 
   if (currentVideo) {
     send({ type: "videoSeek", positionMs: Math.round(position * 1000) });
-    saveProgress(currentVideo.animeId, currentVideo.episodeId, position);
   }
 });
 
@@ -1247,7 +1118,7 @@ startBtn.addEventListener("click", () => {
 
   // YouTube-iframe: el gesto del usuario permite play().
   if (playerMode === "youtube") {
-    // Debug temporal; NO espera readiness ni cambia el flujo.
+    // Registra el estado del reproductor antes de pedir play().
     console.log("[startBtn] youtube isReady", {
       isReady: getYoutubePlayer().isReady(),
       playerMode,
@@ -1270,7 +1141,7 @@ startBtn.addEventListener("click", () => {
     try { videoEl.currentTime = targetSeconds(lastVideoState); } catch { /* ignorar */ }
   }
   videoEl.play().catch((err: unknown) => {
-    // Debug temporal; NO cambia el comportamiento de autoplay.
+    // Si el navegador rechaza la reproducción, se vuelve a mostrar el botón.
     console.error("[startBtn] videoEl.play() rejected", {
       name: err instanceof Error ? err.name : undefined,
       message: err instanceof Error ? err.message : String(err),
@@ -1305,24 +1176,9 @@ openYoutubeBtn.addEventListener("click", () => {
 });
 
 closeVideoBtn.addEventListener("click", () => {
-  if (currentVideo) {
-    saveProgress(currentVideo.animeId, currentVideo.episodeId, absoluteTime());
-  }
   send({ type: "videoStop" });
-  stopLocalVideo();
+  stopVideo();
 });
-
-libraryBtn.addEventListener("click", () => {
-  drawerEl.classList.remove("hidden");
-  renderLibrary();
-});
-
-closeDrawerBtn.addEventListener("click", () => closeDrawer());
-refreshBtn.addEventListener("click", () => void refreshLibrary());
-
-function closeDrawer(): void {
-  drawerEl.classList.add("hidden");
-}
 
 // ─────────────────────────────────────────────
 // PANTALLA COMPLETA
@@ -1362,19 +1218,8 @@ fullscreenBtn.addEventListener("click", () => {
 document.addEventListener("fullscreenchange", updateFullscreenIcon);
 
 // ─────────────────────────────────────────────
-// MENÚ: ANIME vs VÍDEO
+// MENÚ: VÍDEO
 // ─────────────────────────────────────────────
-
-function setActiveTab(tab: "anime" | "video"): void {
-  const anime = tab === "anime";
-
-  tabAnimeBtn.classList.toggle("active", anime);
-  tabVideoBtn.classList.toggle("active", !anime);
-  tabAnimeBtn.setAttribute("aria-selected", String(anime));
-  tabVideoBtn.setAttribute("aria-selected", String(!anime));
-  animePaneEl.classList.toggle("hidden", !anime);
-  videoPaneEl.classList.toggle("hidden", anime);
-}
 
 function setVideoSource(source: "youtube" | "direct"): void {
   videoSource = source;
@@ -1666,9 +1511,6 @@ function isDirectVideoUrl(raw: string): boolean {
   // YouTube (iframe), no a `<video src=...>` (eso da MEDIA_ERR_SRC_NOT_SUPPORTED, código 4).
   if (extractYoutubeId(value)) return false;
 
-  // Ruta ya servida por nuestro Express.
-  if (value.startsWith("/media/")) return true;
-
   try {
     const url = new URL(value);
     return url.protocol === "https:" || url.protocol === "http:";
@@ -1711,10 +1553,8 @@ function startVideoFromInput(): void {
       applyVideoState({
         type: "video",
         sourceType: "youtube",
-        animeId: "video-youtube",
-        episodeId: id,
-        animeTitle: "YouTube",
-        episodeTitle: id,
+        sourceId: id,
+        youtubeId: id,
         title: id,
         // src proxificado; playerModeFor() lo detecta y usa el iframe.
         src: youtubeEmbedSrc(id),
@@ -1737,7 +1577,7 @@ function startVideoFromInput(): void {
   }
 
   if (!isDirectVideoUrl(raw)) {
-    showVideoError("Necesito una URL directa a MP4/WebM (https://…) o /media/…");
+    showVideoError("Necesito una URL directa a MP4/WebM (https://…).");
     return;
   }
 
@@ -1746,12 +1586,9 @@ function startVideoFromInput(): void {
     sourceType: "direct",
     src: raw,
     url: raw,
-    title: raw.startsWith("/media/") ? raw : titleFromUrl(raw),
+    title: titleFromUrl(raw),
   });
 }
-
-tabAnimeBtn.addEventListener("click", () => setActiveTab("anime"));
-tabVideoBtn.addEventListener("click", () => setActiveTab("video"));
 
 srcYoutubeBtn.addEventListener("click", () => setVideoSource("youtube"));
 srcDirectBtn.addEventListener("click", () => setVideoSource("direct"));
@@ -1773,12 +1610,6 @@ videoUrlEl.addEventListener("keydown", (event) => {
 });
 
 videoUrlEl.addEventListener("input", clearVideoError);
-
-window.addEventListener("beforeunload", () => {
-  if (currentVideo) {
-    saveProgress(currentVideo.animeId, currentVideo.episodeId, absoluteTime());
-  }
-});
 
 // ─────────────────────────────────────────────
 // CLIENT ID
@@ -1809,6 +1640,146 @@ async function resolveClientId(): Promise<string> {
 }
 
 // ─────────────────────────────────────────────
+// AUTENTICACIÓN (sesión firmada corta + token de medios)
+// ─────────────────────────────────────────────
+
+interface ActivitySessionData {
+  token: string;
+  expiresAt: number;
+  guildId: string;
+  userId: string;
+}
+
+let session: ActivitySessionData | null = null;
+let sessionPromise: Promise<ActivitySessionData> | null = null;
+
+let mediaToken = "";
+let mediaTokenExpiresAt = 0;
+let mediaTokenTimer: number | null = null;
+
+/** Crea una sesión verificada contra la Activity real. */
+async function createSession(clientId: string): Promise<ActivitySessionData> {
+  if (!discordSdk) throw new Error("Discord SDK no inicializado.");
+
+  const instanceId = discordSdk.instanceId;
+  if (!instanceId) throw new Error("Sin instanceId: abre esta Actividad desde Discord.");
+
+  // `authorize` pide un `code` OAuth2; el canje + verificación ocurren
+  // SIEMPRE en el servidor con el client secret. El cliente nunca lo ve.
+  const authorized = await discordSdk.commands.authorize({
+    client_id: clientId,
+    response_type: "code",
+    prompt: "none",
+    state: crypto.randomUUID(),
+    scope: ["identify"],
+  });
+
+  const res = await fetch("/api/session", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ code: authorized.code, instanceId }),
+  });
+
+  const data = (await res.json().catch(() => null)) as
+    | (Partial<ActivitySessionData> & { message?: string; expiresAt?: number })
+    | null;
+
+  if (!res.ok || !data?.token || !data.guildId) {
+    const reason = data?.message || `HTTP ${res.status}`;
+    throw new Error(`No se pudo verificar la sesión: ${reason}`);
+  }
+
+  return {
+    token: data.token,
+    expiresAt: Number(data.expiresAt ?? 0) || Date.now() + 30 * 60_000,
+    guildId: String(data.guildId),
+    userId: String(data.userId ?? ""),
+  };
+}
+
+async function getSession(): Promise<ActivitySessionData> {
+  if (session && session.expiresAt - Date.now() > 30_000) return session;
+
+  // Varias llamadas a la vez comparten la misma autorización.
+  if (!sessionPromise) {
+    sessionPromise = createSession(resolveClientIdCached)
+      .then((created) => {
+        session = created;
+        return created;
+      })
+      .finally(() => {
+        sessionPromise = null;
+      });
+  }
+
+  return sessionPromise;
+}
+
+let resolveClientIdCached = "";
+
+/** `fetch` autenticado con la sesión; reintenta una vez si caducó. */
+async function apiFetch(url: string, init: RequestInit = {}): Promise<Response> {
+  const attempt = async (): Promise<Response> => {
+    const current = await getSession();
+    const headers = new Headers(init.headers ?? {});
+    headers.set("Authorization", `Bearer ${current.token}`);
+    return fetch(url, { ...init, headers });
+  };
+
+  let res = await attempt();
+
+  if (res.status === 401) {
+    session = null;
+    res = await attempt();
+  }
+
+  return res;
+}
+
+/** Pide un token temporal para /media y /yt* (viaja en la URL, sin cabeceras). */
+async function refreshMediaToken(): Promise<void> {
+  try {
+    const res = await apiFetch("/api/media-token", { method: "POST" });
+    if (!res.ok) return;
+
+    const data = (await res.json()) as { token?: string; expiresAt?: number };
+    if (!data.token) return;
+
+    mediaToken = data.token;
+    mediaTokenExpiresAt = Number(data.expiresAt ?? 0) || Date.now() + 10 * 60_000;
+  } catch (err) {
+    console.warn("[Activity] No se pudo renovar el token de medios:", err);
+  }
+}
+
+function startMediaTokenRefresh(): void {
+  if (mediaTokenTimer !== null) return;
+
+  // Renueva antes de que expire; el servidor da tokens cortos.
+  mediaTokenTimer = window.setInterval(() => {
+    void refreshMediaToken();
+  }, 5 * 60_000);
+}
+
+/**
+ * Añade el token temporal a una URL servida por el propio bot
+ * (<video> no puede mandar cabeceras). No toca URLs externas.
+ */
+function mediaUrl(url: string): string {
+  if (!url) return url;
+  // No toca URLs externas ni rutas estáticas públicas.
+  if (!/^\/(media|yt|yt-mem|yt-stream)(\/|$)/.test(url)) return url;
+  if (!mediaToken || !mediaTokenExpiresAt) {
+    void refreshMediaToken();
+    return url;
+  }
+  if (Date.now() >= mediaTokenExpiresAt - 5_000) void refreshMediaToken();
+
+  const sep = url.includes("?") ? "&" : "?";
+  return `${url}${sep}token=${encodeURIComponent(mediaToken)}`;
+}
+
+// ─────────────────────────────────────────────
 // WEBSOCKET (con reconexión exponencial)
 // ─────────────────────────────────────────────
 
@@ -1818,11 +1789,14 @@ function send(data: unknown): void {
   }
 }
 
-function buildSocketUrl(guildId: string): string {
+function buildSocketUrl(): string {
   // Discord eliminó el prefijo /.proxy/ de las rutas de Activity.
   // Las peticiones van directas al mapping raíz (/) del túnel.
   const protocol = location.protocol === "https:" ? "wss:" : "ws:";
-  return `${protocol}//${location.host}/ws?guild=${encodeURIComponent(guildId)}`;
+  // El token NO sale en logs; es de vida corta y necesario porque el
+  // WebSocket no admite cabeceras. El servidor no lo imprime.
+  const token = session?.token ?? "";
+  return `${protocol}//${location.host}/ws?session=${encodeURIComponent(token)}`;
 }
 
 function scheduleReconnect(): void {
@@ -1835,7 +1809,7 @@ function scheduleReconnect(): void {
 
   reconnectTimer = window.setTimeout(() => {
     reconnectTimer = null;
-    connect(currentGuildId);
+    void connect();
   }, delay);
 }
 
@@ -1857,12 +1831,6 @@ function handleMessage(raw: string): void {
     case "hide":
       handleGifHide();
       break;
-    case "library":
-      if (Array.isArray(message.animes)) {
-        library = message.animes;
-        renderLibrary();
-      }
-      break;
     case "video":
       applyVideoState(message);
       break;
@@ -1873,7 +1841,6 @@ function handleMessage(raw: string): void {
       }
       break;
     case "queueError":
-      setActiveTab("video");
       showVideoError(message.message || "No se pudo actualizar la cola.");
       setQuickQueueMessage(
         message.message || "No se pudo actualizar la cola.",
@@ -1881,18 +1848,17 @@ function handleMessage(raw: string): void {
       );
       break;
     case "videoStop":
-      stopLocalVideo();
+      stopVideo();
       break;
     case "videoError": {
       console.warn("[Activity] Error del servidor:", message.message);
       hidePreparing();
       const externalUrl = message.externalUrl ?? currentYoutubeUrl ?? null;
-      stopLocalVideo();
-      // `stopLocalVideo` limpia estado; conserva URL para "Abrir en YouTube".
+      stopVideo();
+      // `stopVideo` limpia estado; conserva URL para "Abrir en YouTube".
       currentYoutubeUrl = externalUrl;
       openYoutubeBtn.classList.toggle("hidden", !externalUrl);
       hideAutoplay();
-      setActiveTab("video");
       showVideoError(message.message || "No se pudo reproducir.");
       break;
     }
@@ -1901,16 +1867,29 @@ function handleMessage(raw: string): void {
   }
 }
 
-function connect(guildId: string): void {
-  if (!guildId) {
-    setStatus("Sin guild: abre la Actividad desde un canal de voz.", true);
+async function connect(): Promise<void> {
+  let current: ActivitySessionData;
+  try {
+    current = await getSession();
+  } catch (err) {
+    console.error("[Activity] No se pudo verificar la sesión:", err);
+    setStatus("No se pudo verificar la sesión. Revisa la consola.", true);
+    scheduleReconnect();
     return;
   }
 
-  currentGuildId = guildId;
+  const guildId = current.guildId;
+  if (!guildId) {
+    setStatus("Abre esta Actividad desde un canal de voz.", true);
+    return;
+  }
+
+  // El token de medios es aparte y corto; se renueva en segundo plano.
+  if (!mediaToken) await refreshMediaToken();
+  startMediaTokenRefresh();
 
   try {
-    socket = new WebSocket(buildSocketUrl(guildId));
+    socket = new WebSocket(buildSocketUrl());
   } catch (err) {
     console.warn("[Activity] No se pudo crear el WebSocket:", err);
     scheduleReconnect();
@@ -1943,13 +1922,13 @@ function connect(guildId: string): void {
 async function main(): Promise<void> {
   hideGifToast();
   updateBodyModes();
-  setActiveTab("anime");
   setVideoSource("youtube");
   setYoutubeMode("stream");
   renderQueue();
   setStatus("Conectando con Discord…");
 
   const clientId = await resolveClientId();
+  resolveClientIdCached = clientId; // para renovar la sesión al reconectar
   discordSdk = new DiscordSDK(clientId);
 
   await discordSdk.ready();
@@ -1958,31 +1937,10 @@ async function main(): Promise<void> {
   // registra violaciones CSP y fetch bloqueados. DEBE ir tras ready().
   applyUrlMappings();
 
-  // Panel de depuración: ?debug=1 o triple clic en el título.
-  // Sólo observa; NO cambia la lógica de reproducción.
-  initDebugPanel({
-    videoEl,
-    ytEl,
-    titleEl: playerTitleEl,
-    getSnapshot: () => ({
-      playerMode,
-      youtubeMode,
-      sourceType: lastVideoState?.sourceType ?? null,
-      // Part 10: códec que el servidor dice haber enviado.
-      codec: lastVideoState?.codec ?? null,
-      memSrc: lastVideoState?.memSrc ?? null,
-      usingMem,
-    }),
-  });
-
-  const guildId = discordSdk.guildId ?? "";
-
-  if (!guildId) {
-    setStatus("Abre esta Actividad desde un canal de voz.", true);
-    return;
-  }
-
-  connect(guildId);
+  // Sesión verificada + WebSocket. El guildId sale del servidor (de la
+  // instancia verificada con Discord), nunca del `guildId` del cliente.
+  setStatus("Verificando sesión…");
+  await connect();
 }
 
 main().catch((err) => {

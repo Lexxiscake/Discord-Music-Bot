@@ -101,144 +101,9 @@ body.gif-full #home {
   color: var(--text);
 }
 
-.library-head {
-  display: flex;
-  align-items: baseline;
-  gap: 0.6rem;
-}
-
-.library-head h2 {
-  margin: 0;
-  font-size: 0.85rem;
-  font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.08em;
-  color: var(--dim);
-}
-
 .count {
   font-size: 0.75rem;
   color: rgba(255, 255, 255, 0.3);
-}
-
-.library {
-  display: flex;
-  flex-direction: column;
-  gap: 0.5rem;
-  padding-right: 0.2rem;
-}
-
-/* En el menú principal scrollea toda la página, no solo la lista. */
-#home .library {
-  flex: 0 0 auto;
-}
-
-/* En el cajón sobre el vídeo scrollea solo la lista. */
-.drawer .library {
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-}
-
-#home::-webkit-scrollbar,
-.library::-webkit-scrollbar {
-  width: 8px;
-}
-
-#home::-webkit-scrollbar-thumb,
-.library::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.14);
-  border-radius: 999px;
-}
-
-.library details {
-  background: var(--panel);
-  border: 1px solid var(--line);
-  border-radius: 0.75rem;
-  overflow: hidden;
-}
-
-.library summary {
-  list-style: none;
-  cursor: pointer;
-  padding: 0.85rem 1rem;
-  font-weight: 600;
-  font-size: 0.95rem;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-}
-
-.library summary::-webkit-details-marker {
-  display: none;
-}
-
-.library summary::after {
-  content: "▸";
-  color: var(--dim);
-  transition: transform 0.15s ease;
-}
-
-.library details[open] summary::after {
-  transform: rotate(90deg);
-}
-
-.library summary:hover {
-  background: var(--panel-2);
-}
-
-.episodes {
-  display: flex;
-  flex-direction: column;
-  border-top: 1px solid var(--line);
-}
-
-.episode {
-  display: flex;
-  align-items: center;
-  gap: 0.7rem;
-  width: 100%;
-  padding: 0.65rem 1rem;
-  border: 0;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.04);
-  background: transparent;
-  text-align: left;
-}
-
-.episode:last-child {
-  border-bottom: 0;
-}
-
-.episode:hover {
-  background: rgba(124, 108, 255, 0.12);
-}
-
-.ep-num {
-  flex: 0 0 auto;
-  min-width: 1.7rem;
-  height: 1.7rem;
-  display: grid;
-  place-items: center;
-  border-radius: 0.5rem;
-  background: var(--panel-2);
-  font-size: 0.75rem;
-  font-weight: 600;
-  color: var(--dim);
-}
-
-.ep-label {
-  flex: 1;
-  min-width: 0;
-  font-size: 0.88rem;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.ep-progress {
-  flex: 0 0 auto;
-  font-size: 0.72rem;
-  color: var(--accent);
 }
 
 .hint {
@@ -246,15 +111,6 @@ body.gif-full #home {
   text-align: center;
   font-size: 0.72rem;
   color: rgba(255, 255, 255, 0.22);
-}
-
-.library-empty {
-  padding: 1rem;
-  border: 1px dashed var(--line);
-  border-radius: 0.75rem;
-  color: var(--dim);
-  font-size: 0.82rem;
-  line-height: 1.5;
 }
 
 /* ─────────────────────────────────────────────
@@ -581,41 +437,6 @@ body.player-active #player {
 }
 
 /* ─────────────────────────────────────────────
-   CAJÓN DE BIBLIOTECA
-   ───────────────────────────────────────────── */
-
-.drawer {
-  position: absolute;
-  top: 0;
-  right: 0;
-  bottom: 0;
-  z-index: 30;
-  width: min(360px, 88vw);
-  display: flex;
-  flex-direction: column;
-  gap: 0.7rem;
-  padding: 1rem;
-  background: rgba(14, 14, 18, 0.96);
-  backdrop-filter: blur(12px);
-  border-left: 1px solid var(--line);
-  box-shadow: -20px 0 50px rgba(0, 0, 0, 0.5);
-}
-
-.drawer-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-}
-
-.drawer-head h2 {
-  margin: 0;
-  font-size: 0.85rem;
-  text-transform: uppercase;
-  letter-spacing: 0.08em;
-  color: var(--dim);
-}
-
-/* ─────────────────────────────────────────────
    GIF
    ───────────────────────────────────────────── */
 
@@ -691,39 +512,8 @@ body.gif-full .gif-hint {
 
 
 /* -----------------------------------------
-   MENU: ANIME / VIDEO
+   MENÚ: VÍDEO
    ----------------------------------------- */
-
-.tabs {
-  display: flex;
-  gap: 0.4rem;
-  background: var(--panel);
-  border: 1px solid var(--line);
-  border-radius: 999px;
-  padding: 0.3rem;
-}
-
-.tab {
-  flex: 1;
-  border: 0;
-  background: transparent;
-  border-radius: 999px;
-  padding: 0.55rem 0.9rem;
-  font-weight: 600;
-  font-size: 0.85rem;
-  color: var(--dim);
-}
-
-.tab.active {
-  background: var(--accent);
-  color: #fff;
-}
-
-.anime-pane {
-  display: flex;
-  flex-direction: column;
-  gap: 0.5rem;
-}
 
 .video-pane {
   display: flex;

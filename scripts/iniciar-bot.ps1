@@ -93,6 +93,24 @@ function Get-TailscaleDnsName {
   }
 }
 
+function Connect-Tailscale {
+  # Tras un reinicio, el servicio puede quedarse en NoState ("Tailscale is
+  # starting") hasta que arranca el cliente de escritorio. Lanzarlo hace que
+  # Tailscale complete la conexion y recupere el Funnel.
+  $ipn = Join-Path $env:ProgramFiles 'Tailscale\tailscale-ipn.exe'
+  if (-not (Test-Path $ipn)) { return $null }
+
+  Start-Process -FilePath $ipn -WindowStyle Hidden -ErrorAction SilentlyContinue
+
+  $deadline = (Get-Date).AddSeconds(30)
+  while ((Get-Date) -lt $deadline) {
+    Start-Sleep -Milliseconds 750
+    $dnsName = Get-TailscaleDnsName
+    if ($dnsName) { return $dnsName }
+  }
+  return $null
+}
+
 function Start-Funnel([int]$port) {
   if (-not (Test-Path $tailscaleExe)) {
     Warn "Tailscale no esta instalado. La Activity no tendra URL publica fija."
@@ -100,6 +118,10 @@ function Start-Funnel([int]$port) {
   }
 
   $dnsName = Get-TailscaleDnsName
+  if (-not $dnsName) {
+    Ok 'Tailscale no estaba conectado; iniciando el cliente...'
+    $dnsName = Connect-Tailscale
+  }
   if (-not $dnsName) {
     Warn 'Tailscale no esta conectado. Abre Tailscale e inicia sesion.'
     return $null

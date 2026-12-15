@@ -1,7 +1,7 @@
 {
   "name": "discord-music-bot",
   "version": "1.0.0",
-  "description": "Bot de música para Discord con Lavalink (yt-dlp + SoundCloud) y Spotify",
+  "description": "Aiko: Discord music bot with Lavalink (YouTube + SoundCloud), Spotify, social commands and a synchronized Embedded App for watching YouTube together.",
   "main": "dist/index.js",
   "scripts": {
     "dev": "ts-node src/index.ts",
@@ -16,15 +16,24 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Dregxmoon/discord-music-bot.git"
+    "url": "git+https://github.com/Lexxiscake/Discord-Music-Bot.git"
   },
-  "keywords": [],
-  "author": "",
+  "keywords": [
+    "discord",
+    "discord-bot",
+    "music",
+    "lavalink",
+    "spotify",
+    "youtube",
+    "typescript",
+    "discord-activity"
+  ],
+  "author": "Lexxiscake",
   "license": "ISC",
   "bugs": {
-    "url": "https://github.com/Dregxmoon/discord-music-bot/issues"
+    "url": "https://github.com/Lexxiscake/Discord-Music-Bot/issues"
   },
-  "homepage": "https://github.com/Dregxmoon/discord-music-bot#readme",
+  "homepage": "https://github.com/Lexxiscake/Discord-Music-Bot#readme",
   "dependencies": {
     "@discordjs/rest": "^2.6.1",
     "@discordjs/voice": "^0.19.2",

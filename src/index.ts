@@ -29,6 +29,16 @@ import {
 } from "./music/player";
 import { queues } from "./music/queue";
 import { Shoukaku } from "shoukaku";
+import { handleSocialCommand, isSocialCommand } from "./social/commands";
+import { handleSocialComponent } from "./social/components";
+import { startBirthdayScheduler } from "./social/birthdays";
+import { handleHelpCommand, handleHelpComponent, isHelpComponent } from "./help/help";
+import {
+  handleMusicPanelInteraction,
+  handlePanelCommand,
+  isMusicPanelButton,
+} from "./music/panel";
+import { handleClipCommand } from "./music/clip";
 
 const client = new Client({
   intents: [
@@ -54,6 +64,9 @@ async function start() {
   console.log(`✅ Logeado como ${client.user?.tag}`);
   lavalink = createLavalinkClient(client);
   console.log("🧩 Shoukaku creado");
+
+  // Anuncia cumpleaños cada hora (y una vez al arrancar) sin bloquear el login.
+  startBirthdayScheduler(client);
 }
 
 start().catch((err) => {
@@ -107,6 +120,31 @@ client.on("voiceStateUpdate", (oldState: VoiceState, newState: VoiceState) => {
 // ─────────────────────────────────────────────
 
 client.on("interactionCreate", async (interaction: Interaction) => {
+  // Botones, selects y modals (ayuda, panel de música y sociales).
+  if (
+    interaction.isButton() ||
+    interaction.isModalSubmit() ||
+    interaction.isStringSelectMenu()
+  ) {
+    try {
+      if (isHelpComponent(interaction)) {
+        await handleHelpComponent(interaction);
+      } else if (interaction.isButton() && isMusicPanelButton(interaction)) {
+        await handleMusicPanelInteraction(interaction, lavalink);
+      } else if (interaction.isButton() || interaction.isModalSubmit()) {
+        await handleSocialComponent(interaction);
+      }
+    } catch (err) {
+      console.error("[Component Error]", err);
+      if (interaction.isRepliable() && !interaction.replied && !interaction.deferred) {
+        await interaction
+          .reply({ content: "❌ Ocurrió un error con esta interacción.", ephemeral: true })
+          .catch(() => null);
+      }
+    }
+    return;
+  }
+
   if (!interaction.isChatInputCommand()) return;
 
   const { commandName } = interaction;
@@ -117,6 +155,27 @@ client.on("interactionCreate", async (interaction: Interaction) => {
         content: "❌ Este bot solo funciona dentro de un servidor.",
         ephemeral: true,
       });
+      return;
+    }
+
+    // Comandos que no dependen de Lavalink.
+    if (commandName === "ayuda") {
+      await handleHelpCommand(interaction);
+      return;
+    }
+
+    if (commandName === "clip") {
+      await handleClipCommand(interaction);
+      return;
+    }
+
+    if (commandName === "panel") {
+      await handlePanelCommand(interaction);
+      return;
+    }
+
+    if (isSocialCommand(commandName)) {
+      await handleSocialCommand(interaction);
       return;
     }
 

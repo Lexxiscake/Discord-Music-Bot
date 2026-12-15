@@ -79,10 +79,32 @@ export function applyUrlMappings(mappings: UrlMapping[] = APP_URL_MAPPINGS): voi
   wrapFetchForLogging();
 }
 
+/** Redacta los valores de query (tokens incluidos) antes de loguear una URL. */
+function safeReason(reason: unknown): unknown {
+  if (reason instanceof Error) {
+    return { name: reason.name, message: scrubUrlParams(reason.message) };
+  }
+  if (typeof reason === "string") return scrubUrlParams(reason);
+  return reason;
+}
+
+function scrubUrlParams(url: string | null): string | null {
+  if (!url) return url;
+  try {
+    const parsed = new URL(url, window.location.origin);
+    for (const key of [...parsed.searchParams.keys()]) {
+      parsed.searchParams.set(key, "[redacted]");
+    }
+    return parsed.toString();
+  } catch {
+    return url.replace(/([?&][^=]+=)[^&]*/g, "$1[redacted]");
+  }
+}
+
 function installCspAndFetchLogging(): void {
   window.addEventListener("securitypolicyviolation", (event) => {
     console.error("[CSP] Violación de Content-Security-Policy", {
-      blockedURI: event.blockedURI,
+      blockedURI: scrubUrlParams(event.blockedURI || null),
       violatedDirective: event.violatedDirective,
       effectiveDirective: event.effectiveDirective,
       originalPolicy: event.originalPolicy,
@@ -91,12 +113,12 @@ function installCspAndFetchLogging(): void {
       columnNumber: event.columnNumber,
       sample: event.sample,
       disposition: event.disposition,
-      documentURI: event.documentURI,
+      documentURI: scrubUrlParams(event.documentURI || null),
     });
   });
 
   window.addEventListener("unhandledrejection", (event) => {
-    console.error("[CSP/fetch] unhandledrejection (posible bloqueo CSP)", event.reason);
+    console.error("[CSP/fetch] unhandledrejection (posible bloqueo CSP)", safeReason(event.reason));
   });
 
   // Errores de carga de recursos (script, img, iframe, media, stylesheet).
@@ -122,7 +144,7 @@ function installCspAndFetchLogging(): void {
           // puede ser decoder (MEDIA_ERR_SRC_NOT_SUPPORTED/DECODER_ERROR...).
           console.error("[media] error de decoder/red, no CSP", {
             tag: target.tagName,
-            src,
+            src: scrubUrlParams(src),
             code: mediaError.code,
             message: mediaError.message,
             readyState:
@@ -133,7 +155,7 @@ function installCspAndFetchLogging(): void {
         } else {
           console.error("[CSP/resource] fallo de carga", {
             tag: target.tagName,
-            src,
+            src: scrubUrlParams(src),
           });
         }
       } else {
@@ -162,7 +184,7 @@ function wrapFetchForLogging(): void {
       return await patched.call(window, input, init);
     } catch (err) {
       // Un bloqueo por CSP suele rechazar con TypeError sin respuesta.
-      console.error("[CSP/fetch] fetch bloqueado o fallido", { url, error: err });
+      console.error("[CSP/fetch] fetch bloqueado o fallido", { url: scrubUrlParams(url), error: err });
       throw err;
     }
   };

@@ -4,7 +4,7 @@
 // Discord bloquea el iframe de YouTube dentro de la Actividad (el embed
 // queda en blanco). Por eso NO embebemos nada: el servidor descarga el
 // vídeo con yt-dlp, lo mezcla a MP4 con ffmpeg y lo sirve en /yt/:id con
-// soporte de Range. El cliente usa el mismo reproductor que el anime
+// soporte de Range. El cliente usa el reproductor `<video>` habitual
 // (seek, volumen, pantalla completa y sincronización entre espectadores).
 
 import { execFile, spawn } from "child_process";
@@ -1000,6 +1000,23 @@ export function invalidateStreamSources(videoId: string): void {
   }
 }
 
+// ─────────────────────────────────────────────
+// TOKEN INTERNO PARA /yt-raw
+// ─────────────────────────────────────────────
+// /yt-raw solo lo consume ffmpeg en localhost, pero el túnel también llega a
+// 127.0.0.1, así que no basta con mirar la IP. El servidor genera un secreto
+// de arranque y lo inyecta aquí para firmar las URLs internas de ffmpeg.
+
+let internalToken = "";
+
+export function setInternalAuthToken(token: string): void {
+  internalToken = token;
+}
+
+function internalAuthQuery(): string {
+  return internalToken ? `&itok=${encodeURIComponent(internalToken)}` : "";
+}
+
 /**
  * Entrada de ffmpeg para una pista. Normalmente se usa el proxy local
  * (`/yt-raw`) para reescribir los rangos por sufijo. Si yt-dlp devolvió un
@@ -1031,7 +1048,7 @@ export function spawnStreamProcess(
 ): ChildProcess {
   const seek = String(Math.max(0, Math.floor(startSeconds)));
   const base = localBase.replace(/\/+$/, "");
-  const codecQuery = `?codec=${encodeURIComponent(sources.requestedCodec ?? sources.codec ?? "unknown")}`;
+  const codecQuery = `?codec=${encodeURIComponent(sources.requestedCodec ?? sources.codec ?? "unknown")}${internalAuthQuery()}`;
 
   const video = ffmpegInput(
     sources,
@@ -1220,7 +1237,7 @@ function remuxToFile(
 ): Promise<void> {
   return new Promise((resolve, reject) => {
     const base = localBase.replace(/\/+$/, "");
-    const codecQuery = `?codec=${encodeURIComponent(sources.requestedCodec ?? sources.codec ?? "unknown")}`;
+    const codecQuery = `?codec=${encodeURIComponent(sources.requestedCodec ?? sources.codec ?? "unknown")}${internalAuthQuery()}`;
 
     const video = ffmpegInput(
       sources,

@@ -1,10 +1,29 @@
+# Dependencias
 node_modules/
+
+# Variables de entorno y secretos
 .env
+.env.*
+!.env.example
+!activity-client/.env.example
+
+# Salidas de build
 dist/
-/public/
-lavalink-server/
-*.log
+public/
+activity-client/dist/
+
+# Datos y cachés de ejecución
+data/
+youtube-cache/
 .cache/
-youtube-cache/cookies.txt
-bot.log*
-tunnel.*.log
+lavalink-server/
+
+# Logs
+*.log
+*.log.*
+
+# Sistema operativo / editores
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
