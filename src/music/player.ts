@@ -591,17 +591,32 @@ function attachPlayerListeners(
 
   player.on("stuck", async () => {
     console.warn(`[Player:${guildId}] Track trabado, saltando…`);
-    // Si el trabado era una alternativa, la siguiente de la cadena
-    // entra ahora (sola) en vez de perderse los reintentos restantes.
     const q = queues.get(guildId);
     const current = q?.currentTrack;
     if (q && current && isFallbackTrack(current)) {
+      // Si la trabada era una alternativa, la siguiente de la cadena
+      // entra ahora (sola) en vez de perderse los reintentos restantes.
       const nextAlt = q.fallbackChain?.shift();
       if (nextAlt) {
         console.log(
           `[Player:${guildId}] Probando siguiente alternativa: ${nextAlt.info.title}`
         );
         q.tracks.unshift({ track: nextAlt } as QueueItem);
+      }
+    } else if (q && current) {
+      // Canción original trabada: igual que en `exception`, probar
+      // la primera alternativa de SoundCloud (resto en cadena apartada).
+      const alts = await resolveAlternatives(shoukaku, current);
+      if (queues.get(guildId) === q && alts.length > 0) {
+        console.log(
+          `[Player:${guildId}] ${alts.length} alternativa(s) para "${current.info.title}"`
+        );
+        q.fallbackChain = alts.slice(1);
+        q.tracks.unshift({ track: alts[0] } as QueueItem);
+        await safeSend(
+          q.textChannel,
+          `🔄 La canción se trabó — probando alternativa en SoundCloud…`
+        );
       }
     }
     notifyStopIfIdle(guildId);
