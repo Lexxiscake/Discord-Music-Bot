@@ -17,11 +17,11 @@ export function createLavalinkClient(client: Client) {
       // Lavalink tarda ~30s en arrancar en la Pi; con los valores por
       // defecto (3 intentos x 5s) el nodo se rendía antes de que el
       // servidor volviera y el bot quedaba sin conexión ni voz.
+      // OJO: sin `resume` de sesión — no sobrevive a un reinicio del
+      // servidor y bloqueaba la reconexión; basta la reanudación por
+      // librería (re-une los players a la sesión nueva).
       reconnectTries: 60,
       reconnectInterval: 5,
-      // Reanudar la sesión/players tras una caída o reinicio de Lavalink.
-      resume: true,
-      resumeTimeout: 120,
       resumeByLibrary: true,
     }
   );
