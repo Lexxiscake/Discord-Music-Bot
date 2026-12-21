@@ -4,6 +4,7 @@ import { queues, GuildQueue, QueueItem, SpotifyMeta } from "./queue";
 import { resolveSpotifyUrl } from "./spotify";
 import { notifySpecialSong, notifyStop } from "../activity/server";
 import { matchSpecialSong } from "../activity/specialSongs";
+import { resolveStreamSources } from "../activity/youtube";
 
 // ─────────────────────────────────────────────
 // CONSTANTES
@@ -817,20 +818,93 @@ const advancing      = new Set<string>();
 const advancePending = new Set<string>();
 
 /**
- * Precarga en segundo plano la siguiente pista pendiente (p. ej. de una
- * playlist de Spotify) mientras suena la actual: su `loadtracks` (~4s en
- * la Pi) se solapa con la reproducción y el cambio de pista no lo paga.
- * Las pistas ya resueltas no necesitan nada: su extracción al reproducir
- * ocurre dentro de Lavalink.
+ * Precarga en segundo plano la siguiente pista mientras suena la
+ * actual, en dos capas:
+ *  1. Si está pendiente (p. ej. de una playlist de Spotify), resolver
+ *     sus metadatos (`loadtracks`, ~4s en la Pi se solapan).
+ *  2. Si ya está resuelta y es de YouTube, pre-extraer su URL directa
+ *     de audio (el trabajo pesado, ~11s) para reproducirla al instante
+ *     al llegar el cambio (ver `prepareNextAudio`).
  */
 function preloadNext(shoukaku: Shoukaku, queue: GuildQueue): void {
   const next = queue.tracks[0];
-  if (!next?.pending || next.track) return;
-  void resolveItem(shoukaku, next)
-    .then((track) => {
-      if (track) next.track = track;
-    })
-    .catch(() => {});
+  if (!next) return;
+
+  if (next.pending && !next.track) {
+    void resolveItem(shoukaku, next)
+      .then((track) => {
+        if (track) {
+          next.track = track;
+          prepareNextAudio(shoukaku, next);
+        }
+      })
+      .catch(() => {});
+    return;
+  }
+
+  if (next.track) prepareNextAudio(shoukaku, next);
+}
+
+function youtubeIdFromTrack(track: Track): string | null {
+  const id = track.info.identifier ?? "";
+  if (/^[A-Za-z0-9_-]{11}$/.test(id)) return id;
+  const m = /[?&]v=([A-Za-z0-9_-]{11})/.exec(track.info.uri ?? "");
+  return m?.[1] ?? null;
+}
+
+/**
+ * Pre-extrae la URL directa de audio de la siguiente pista de YouTube
+ * (mismo resolver que usa la Activity) y la deja lista como pista de
+ * fuente http: al llegar el cambio, Lavalink solo conecta al CDN.
+ * Si algo falla, la pista se reproduce por el camino normal.
+ */
+function prepareNextAudio(shoukaku: Shoukaku, item: QueueItem): void {
+  const orig = item.track;
+  if (!orig || item.prepared || item.preparingAudio) return;
+
+  const source = orig.info.sourceName ?? "";
+  if (source !== "youtube" && source !== "yt-dlp") return;
+
+  const videoId = youtubeIdFromTrack(orig);
+  if (!videoId) return;
+
+  item.preparingAudio = true;
+  const startedAt = Date.now();
+  void (async () => {
+    try {
+      const sources = await resolveStreamSources(videoId);
+      // Par vídeo+audio: usar solo el audio. Formato único: es
+      // progresivo (trae el audio), también sirve para música.
+      const audioUrl = sources.audioUrl ?? sources.videoUrl;
+      if (!audioUrl) return;
+
+      const res = await getNode(shoukaku).rest.resolve(audioUrl);
+      if (!res || res.loadType !== "track") return;
+
+      const prepared = res.data as Track;
+      // Conserva los metadatos visibles de la pista original; solo
+      // cambia el stream (encoded) al de la URL directa.
+      prepared.info = {
+        ...prepared.info,
+        title: orig.info.title,
+        author: orig.info.author,
+        length: orig.info.length,
+        uri: orig.info.uri,
+        identifier: orig.info.identifier,
+      };
+      item.prepared = { track: prepared, expiresAt: sources.expiresAt };
+      console.log(
+        `[Preload] Audio directo listo en ${Date.now() - startedAt}ms: ${orig.info.title}`
+      );
+    } catch (err) {
+      console.warn(
+        `[Preload] Sin pre-extraer "${orig.info.title}":`,
+        err instanceof Error ? err.message : err
+      );
+    } finally {
+      item.preparingAudio = false;
+    }
+  })();
 }
 
 async function playNextInternal(
@@ -870,7 +944,12 @@ async function playNextInternal(
     let track: Track | null = null;
 
     if (next.track) {
-      track = next.track;
+      // Versión pre-extraída (URL directa): cambio casi instantáneo.
+      // Si caducó, se descarta y se reproduce la pista normal.
+      track =
+        next.prepared && Date.now() < next.prepared.expiresAt
+          ? next.prepared.track
+          : next.track;
     } else if (next.pending) {
       const label = next.pending.artist
         ? `${next.pending.name} - ${next.pending.artist}`

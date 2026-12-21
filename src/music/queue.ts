@@ -9,6 +9,14 @@ export interface SpotifyMeta {
 export interface QueueItem {
   track?: Track;
   pending?: SpotifyMeta;
+  /**
+   * Versión pre-extraída de `track` como URL directa de audio (fuente
+   * http de Lavalink), preparada en segundo plano mientras suena la
+   * anterior para que el cambio de pista sea casi instantáneo.
+   */
+  prepared?: { track: Track; expiresAt: number };
+  /** Hay una pre-extracción de audio en curso para este item. */
+  preparingAudio?: boolean;
 }
 
 export interface GuildQueue {
