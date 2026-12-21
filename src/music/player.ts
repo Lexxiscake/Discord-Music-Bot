@@ -736,6 +736,7 @@ export async function playSong(
         queue.history.push(firstItem, ...restItems);
         trimHistory(queue);
 
+        if (queue.playing) preloadNext(shoukaku, queue);
         if (!queue.playing) await playNext(shoukaku, guildId, queue.textChannel);
 
         return (
@@ -770,6 +771,7 @@ export async function playSong(
       }
 
       trimHistory(queue);
+      if (queue.playing) preloadNext(shoukaku, queue);
       if (!queue.playing) await playNext(shoukaku, guildId, queue.textChannel);
 
       return isPlaylist
@@ -793,6 +795,7 @@ export async function playSong(
     queue.history.push(item);
     trimHistory(queue);
 
+    if (queue.playing) preloadNext(shoukaku, queue);
     if (!queue.playing) await playNext(shoukaku, guildId, queue.textChannel);
 
     return queue.currentTrack === resolved
@@ -812,6 +815,23 @@ export async function playSong(
 // Evita que `end` y `exception` disparen dos reproducciones a la vez.
 const advancing      = new Set<string>();
 const advancePending = new Set<string>();
+
+/**
+ * Precarga en segundo plano la siguiente pista pendiente (p. ej. de una
+ * playlist de Spotify) mientras suena la actual: su `loadtracks` (~4s en
+ * la Pi) se solapa con la reproducción y el cambio de pista no lo paga.
+ * Las pistas ya resueltas no necesitan nada: su extracción al reproducir
+ * ocurre dentro de Lavalink.
+ */
+function preloadNext(shoukaku: Shoukaku, queue: GuildQueue): void {
+  const next = queue.tracks[0];
+  if (!next?.pending || next.track) return;
+  void resolveItem(shoukaku, next)
+    .then((track) => {
+      if (track) next.track = track;
+    })
+    .catch(() => {});
+}
 
 async function playNextInternal(
   shoukaku: Shoukaku,
@@ -894,6 +914,7 @@ async function playNextInternal(
         `🎵 **${track.info.title}** \`[${dur}]\`` +
         (remaining > 0 ? ` — 📋 ${remaining} en cola` : "")
       );
+      preloadNext(shoukaku, queue);
       return;
     } catch (err) {
       console.error("[playNext] Error:", err);
