@@ -288,6 +288,19 @@ function cleanTitleForSearch(title: string): string {
 // Marca tracks que ya vinieron de una fuente alternativa
 // para no entrar en un bucle infinito de reintentos.
 const fallbackTracks = new WeakSet<object>();
+// Mismo criterio por id+fuente: Shoukaku puede entregar objetos Track
+// nuevos para el mismo recurso al reportar fallos.
+const fallbackKeys = new Set<string>();
+
+function fallbackKey(t: Track): string {
+  return `${t.info.sourceName ?? ""}|${t.info.identifier ?? ""}`;
+}
+
+function isFallbackTrack(t: Track | null | undefined): boolean {
+  if (!t) return false;
+  if (fallbackTracks.has(t)) return true;
+  return t.info.identifier ? fallbackKeys.has(fallbackKey(t)) : false;
+}
 
 async function resolveAlternatives(
   shoukaku: Shoukaku,
@@ -329,6 +342,7 @@ async function resolveAlternatives(
       seen.add(key);
 
       fallbackTracks.add(t);
+      if (t.info.identifier) fallbackKeys.add(fallbackKey(t));
       out.push(t);
     }
   }
@@ -532,7 +546,10 @@ function attachPlayerListeners(
     notifyStopIfIdle(guildId, q);
 
     // Si la canción no venía del fallback, buscar alternativas en SoundCloud.
-    if (failed && !fallbackTracks.has(failed)) {
+    // Solo entra LA PRIMERA a la cola; el resto queda apartado en
+    // `fallbackChain` y se prueba uno a uno si esa también falla
+    // (sin ocupar la cola visible del usuario).
+    if (failed && !isFallbackTrack(failed)) {
       const alts = await resolveAlternatives(shoukaku, failed);
 
       // La cola pudo borrarse mientras resolvíamos las alternativas.
@@ -545,14 +562,27 @@ function attachPlayerListeners(
         for (const a of alts) {
           console.log(`   → ${a.info.title} (${a.info.sourceName})`);
         }
-        // Encolar en orden invertido: playNext usa shift()
-        q.tracks.unshift(...alts.reverse().map((a) => ({ track: a } as QueueItem)));
+        q.fallbackChain = alts.slice(1);
+        q.tracks.unshift({ track: alts[0] } as QueueItem);
         await safeSend(
           q.textChannel,
           `🔄 La canción falló — probando alternativa en SoundCloud…`
         );
       } else {
+        q.fallbackChain = undefined;
         console.warn(`[Player:${guildId}] Sin alternativas: ${title}`);
+      }
+    } else if (failed && isFallbackTrack(failed)) {
+      // La alternativa en curso también falló: probar la siguiente de
+      // la cadena (nunca estuvo encolada; entra ahora, sola).
+      const nextAlt = q.fallbackChain?.shift();
+      if (nextAlt) {
+        console.log(
+          `[Player:${guildId}] Probando siguiente alternativa: ${nextAlt.info.title}`
+        );
+        q.tracks.unshift({ track: nextAlt } as QueueItem);
+      } else {
+        q.fallbackChain = undefined;
       }
     }
 
@@ -561,6 +591,19 @@ function attachPlayerListeners(
 
   player.on("stuck", async () => {
     console.warn(`[Player:${guildId}] Track trabado, saltando…`);
+    // Si el trabado era una alternativa, la siguiente de la cadena
+    // entra ahora (sola) en vez de perderse los reintentos restantes.
+    const q = queues.get(guildId);
+    const current = q?.currentTrack;
+    if (q && current && isFallbackTrack(current)) {
+      const nextAlt = q.fallbackChain?.shift();
+      if (nextAlt) {
+        console.log(
+          `[Player:${guildId}] Probando siguiente alternativa: ${nextAlt.info.title}`
+        );
+        q.tracks.unshift({ track: nextAlt } as QueueItem);
+      }
+    }
     notifyStopIfIdle(guildId);
     try { await player.stopTrack(); } catch {}
   });
@@ -780,6 +823,7 @@ async function playNextInternal(
 
     if (!next) {
       advancePending.delete(guildId);
+      queue.fallbackChain = undefined;
       notifyStop(guildId);
       await safeSend(queue.textChannel ?? textChannel, "📭 Cola vacía. ¡Hasta la próxima!");
       // Programa desconexión en vez de desconectar inmediatamente
@@ -813,6 +857,9 @@ async function playNextInternal(
 
     queue.playing      = true;
     queue.currentTrack = track;
+    // Una pista normal nueva cierra cualquier cadena de alternativas
+    // pendiente; una alternativa en curso la conserva por si falla.
+    if (!isFallbackTrack(track)) queue.fallbackChain = undefined;
     queue.startedAt    = Date.now();
     queue.pausedAt     = 0;
     queue.paused       = false;

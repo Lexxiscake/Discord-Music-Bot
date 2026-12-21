@@ -33,6 +33,12 @@ export interface GuildQueue {
   paused: boolean;
   /** true si la pausa la hizo el bot al quedarse solo el canal */
   autoPaused: boolean;
+  /**
+   * Alternativas de SoundCloud pendientes de probar para la canción
+   * actual (en orden). NO forman parte de `tracks`: se consumen de una
+   * en una solo si la alternativa en curso también falla.
+   */
+  fallbackChain?: Track[];
 }
 
 export const queues = new Map<string, GuildQueue>();
